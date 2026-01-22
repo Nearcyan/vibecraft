@@ -8,20 +8,29 @@
 import './styles/index.css'
 import * as THREE from 'three'
 import { WorkshopScene, ZONE_COLORS, type Zone, type CameraMode } from './scene/WorkshopScene'
-// Character model - swap by changing the import:
+// Character models
 // import { Claude } from './entities/Claude'      // Original simple character
-import { Claude } from './entities/ClaudeMon'      // Robot buddy character
+import { Claude } from './entities/ClaudeMon' // Robot buddy character (used for both Claude and OpenCode)
+import { Flower } from './entities/Flower' // Flower head character
+import { AfroSamurai } from './entities/AfroSamurai' // Afro Samurai character
+import { Pacman } from './entities/Pacman' // Classic Pacman character
+import { Rick } from './entities/Rick' // Rick Sanchez character
+import { Morty } from './entities/Morty' // Morty Smith character
+import { Ninja } from './entities/Ninja' // Stealthy ninja character
+import { Wizard } from './entities/Wizard' // Mystical wizard character
+import type { ICharacter, CharacterOptions } from './entities/ICharacter'
 import { SubagentManager } from './entities/SubagentManager'
 import { EventClient } from './events/EventClient'
 import { eventBus, type EventContext, type EventType } from './events/EventBus'
-import { registerAllHandlers } from './events/handlers'
+import { registerAllHandlers, configureCommitHandlers, updateConfetti } from './events/handlers'
 import {
   type ClaudeEvent,
   type PreToolUseEvent,
   type PostToolUseEvent,
   type ManagedSession,
 } from '../shared/types'
-import { soundManager } from './audio'
+import { soundManager, SOUND_CATEGORIES, SOUND_LABELS } from './audio'
+import type { SoundName } from './audio'
 
 // Expose for console testing (can remove in production)
 ;(window as any).soundManager = soundManager
@@ -40,15 +49,8 @@ import {
   type QuestionData,
 } from './ui/QuestionModal'
 import { toast } from './ui/Toast'
-import {
-  setupZoneInfoModal,
-  showZoneInfoModal,
-  setZoneInfoSoundEnabled,
-} from './ui/ZoneInfoModal'
-import {
-  setupZoneCommandModal,
-  showZoneCommandModal,
-} from './ui/ZoneCommandModal'
+import { setupZoneInfoModal, showZoneInfoModal, setZoneInfoSoundEnabled } from './ui/ZoneInfoModal'
+import { setupZoneCommandModal, showZoneCommandModal } from './ui/ZoneCommandModal'
 import {
   setupPermissionModal,
   showPermissionModal,
@@ -56,10 +58,16 @@ import {
 } from './ui/PermissionModal'
 import { setupSlashCommands, isSlashCommand } from './ui/SlashCommands'
 import { setupDirectoryAutocomplete } from './ui/DirectoryAutocomplete'
+import { setupNewSessionModal, type SessionFlags } from './ui/NewSessionModal'
+import { fetchOpenCodeProviders } from './ui/OpenCodeProviderSelect'
 import { checkForUpdates } from './ui/VersionChecker'
 import { drawMode } from './ui/DrawMode'
 import { setupTextLabelModal, showTextLabelModal } from './ui/TextLabelModal'
+import { smartSuggestions } from './ui/SmartSuggestions'
 import { createSessionAPI, type SessionAPI } from './api'
+import { replayController, ReplaySceneManager, type SceneSnapshot } from './replay'
+import { setupReplayControls, type ReplayControls } from './ui/ReplayControls'
+import { initializePlugins, pluginManager } from './plugins'
 
 // ============================================================================
 // Configuration
@@ -88,12 +96,82 @@ const WS_URL = import.meta.env.DEV
   ? `ws://${window.location.host}/ws`
   : `ws://localhost:${AGENT_PORT}`
 
-const API_URL = import.meta.env.DEV
-  ? '/api'
-  : `http://localhost:${AGENT_PORT}`
+const API_URL = import.meta.env.DEV ? '/api' : `http://localhost:${AGENT_PORT}`
 
 // Create session API instance
 const sessionAPI = createSessionAPI(API_URL)
+
+// ============================================================================
+// Character Factory
+// ============================================================================
+
+/**
+ * Get the selected character type from settings
+ */
+function getSelectedCharacterType(): string {
+  return localStorage.getItem('vibecraft-character') || 'robot'
+}
+
+/**
+ * Character theme colors for robot variations
+ */
+const CHARACTER_THEMES = {
+  robot: {
+    color: 0x2a3a4a, // Dark blue-gray metal (default)
+    scale: 1,
+  },
+  rick: {
+    color: 0x7dd3fc, // Light blue-cyan (Rick's hair/skin tone)
+    scale: 1.1, // Rick is slightly taller
+  },
+  morty: {
+    color: 0xfde047, // Yellow (Morty's shirt)
+    scale: 0.85, // Morty is smaller
+  },
+  ninja: {
+    color: 0x1a1a2e, // Dark ninja outfit
+    scale: 0.95,
+  },
+  wizard: {
+    color: 0x6366f1, // Purple wizard robe
+    scale: 1.05,
+  },
+}
+
+/**
+ * Create the appropriate character based on settings
+ */
+function createCharacter(scene: WorkshopScene, options: CharacterOptions): ICharacter {
+  const characterType = getSelectedCharacterType()
+
+  // Special character classes (unique designs, not robot variants)
+  switch (characterType) {
+    case 'flower':
+      return new Flower(scene, options)
+    case 'afrosamurai':
+      return new AfroSamurai(scene, options)
+    case 'pacman':
+      return new Pacman(scene, options)
+    case 'rick':
+      return new Rick(scene, options)
+    case 'morty':
+      return new Morty(scene, options)
+    case 'ninja':
+      return new Ninja(scene, options)
+    case 'wizard':
+      return new Wizard(scene, options)
+  }
+
+  // Robot variants with theme colors
+  const theme =
+    CHARACTER_THEMES[characterType as keyof typeof CHARACTER_THEMES] || CHARACTER_THEMES.robot
+  const themedOptions = {
+    ...options,
+    color: options.color ?? theme.color,
+    scale: (options.scale ?? 1) * theme.scale,
+  }
+  return new Claude(scene, themedOptions)
+}
 
 // ============================================================================
 // State
@@ -101,7 +179,7 @@ const sessionAPI = createSessionAPI(API_URL)
 
 /** Per-session state */
 interface SessionState {
-  claude: Claude
+  claude: ICharacter
   subagents: SubagentManager
   zone: Zone
   color: number
@@ -116,22 +194,29 @@ interface AppState {
   scene: WorkshopScene | null
   client: EventClient | null
   sessions: Map<string, SessionState>
-  focusedSessionId: string | null  // Currently focused session for camera/prompts
+  focusedSessionId: string | null // Currently focused session for camera/prompts
   eventHistory: ClaudeEvent[]
-  managedSessions: ManagedSession[]  // Managed sessions from server
-  selectedManagedSession: string | null  // Selected managed session ID for prompts
-  serverCwd: string  // Server's working directory
-  attentionSystem: AttentionSystem | null  // Manages attention queue and notifications
-  timelineManager: TimelineManager | null  // Manages icon timeline
-  feedManager: FeedManager | null  // Manages activity feed
-  soundEnabled: boolean  // Whether to play sounds
-  hasAutoOverviewed: boolean  // Whether we've done initial auto-overview for 2+ sessions
-  userChangedCamera: boolean  // Whether user has manually changed camera (to avoid overriding)
-  voice: VoiceState | null  // Voice input state and controls
-  lastPrompts: Map<string, string>  // Last prompt sent per Claude session ID
-  promptHistory: string[]  // History of sent prompts for up/down navigation
-  historyIndex: number  // Current position in history (-1 = not navigating)
-  historyDraft: string  // Saved draft when navigating history
+  managedSessions: ManagedSession[] // Managed sessions from server
+  selectedManagedSession: string | null // Selected managed session ID for prompts
+  serverCwd: string // Server's working directory
+  attentionSystem: AttentionSystem | null // Manages attention queue and notifications
+  timelineManager: TimelineManager | null // Manages icon timeline
+  feedManager: FeedManager | null // Manages activity feed
+  soundEnabled: boolean // Whether to play sounds
+  hasAutoOverviewed: boolean // Whether we've done initial auto-overview for 2+ sessions
+  userChangedCamera: boolean // Whether user has manually changed camera (to avoid overriding)
+  voice: VoiceState | null // Voice input state and controls
+  lastPrompts: Map<string, string> // Last prompt sent per Claude session ID
+  promptHistory: string[] // History of sent prompts for up/down navigation
+  historyIndex: number // Current position in history (-1 = not navigating)
+  historyDraft: string // Saved draft when navigating history
+  // Replay mode state
+  replaySceneManager: ReplaySceneManager | null // Manages scene state during replay
+  replayControls: ReplayControls | null // UI controls for replay
+  replaySnapshot: SceneSnapshot | null // Snapshot of scene state before replay
+  // Sidebar state
+  showArchivedSessions: boolean // Whether to show archived sessions
+  draggingSessionId: string | null // Session being dragged for reorder
 }
 
 const state: AppState = {
@@ -143,21 +228,38 @@ const state: AppState = {
   serverCwd: '~',
   managedSessions: [],
   selectedManagedSession: null,
-  attentionSystem: null,  // Initialized in init()
-  timelineManager: null,  // Initialized in init()
-  feedManager: null,  // Initialized in init()
+  attentionSystem: null, // Initialized in init()
+  timelineManager: null, // Initialized in init()
+  feedManager: null, // Initialized in init()
   soundEnabled: true,
   hasAutoOverviewed: false,
   userChangedCamera: false,
-  voice: null,  // Initialized in setupVoiceInput()
+  voice: null, // Initialized in setupVoiceInput()
   lastPrompts: new Map(),
   promptHistory: [],
   historyIndex: -1,
   historyDraft: '',
+  // Replay state
+  replaySceneManager: null,
+  replayControls: null,
+  replaySnapshot: null,
+  // Sidebar state
+  showArchivedSessions: false,
+  draggingSessionId: null,
 }
 
 // Expose for console testing (can remove in production)
 ;(window as any).state = state
+
+// Track zone creation times to prevent premature orphan cleanup
+// Zones created within the grace period won't be deleted even if not in session list
+const zoneCreationTimes = new Map<string, number>()
+const ZONE_GRACE_PERIOD_MS = 10000 // 10 seconds grace period after creation
+
+// Track when zones first became orphaned (not in session list)
+// Zones are only deleted if orphaned for longer than ORPHAN_TIMEOUT_MS
+const zoneOrphanedTimes = new Map<string, number>()
+const ORPHAN_TIMEOUT_MS = 120000 // 2 minutes - zones stay visible even if session is gone
 
 // Track pending zone hints for direction-aware placement
 // Maps managed session name → click position (used when zone is created)
@@ -190,7 +292,7 @@ function renderManagedSessions(): void {
   const allCount = document.getElementById('all-sessions-count')
   if (allCount) {
     const count = state.managedSessions.length
-    const working = state.managedSessions.filter(s => s.status === 'working').length
+    const working = state.managedSessions.filter((s) => s.status === 'working').length
     if (count === 0) {
       allCount.textContent = 'Click "+ New" to start'
     } else if (working > 0) {
@@ -208,12 +310,83 @@ function renderManagedSessions(): void {
     allItem.classList.toggle('active', state.selectedManagedSession === null)
   }
 
-  state.managedSessions.forEach((session, index) => {
+  // Filter: hide archived unless showArchivedSessions is true
+  const visibleSessions = state.managedSessions.filter(
+    (s) => !s.archived || state.showArchivedSessions
+  )
+
+  // Count archived for header
+  const archivedCount = state.managedSessions.filter((s) => s.archived).length
+
+  // Sort: pinned first, then by sortOrder (lower first), then by createdAt (oldest first)
+  const sortedSessions = [...visibleSessions].sort((a, b) => {
+    // Pinned items first
+    if (a.pinned && !b.pinned) return -1
+    if (!a.pinned && b.pinned) return 1
+    // Then by sortOrder (default to Infinity for items without sortOrder)
+    const orderA = a.sortOrder ?? Infinity
+    const orderB = b.sortOrder ?? Infinity
+    if (orderA !== orderB) return orderA - orderB
+    // Finally by createdAt (oldest first, as newer sessions should be at bottom)
+    return a.createdAt - b.createdAt
+  })
+
+  // Add "Show Archived" toggle if there are archived sessions
+  if (archivedCount > 0) {
+    const toggleEl = document.createElement('div')
+    toggleEl.className = 'session-archive-toggle'
+    const toggleBtn = document.createElement('button')
+    toggleBtn.className = 'archive-toggle-btn'
+    toggleBtn.textContent = `${state.showArchivedSessions ? '📦 Hide Archived' : '📦 Show Archived'} (${archivedCount})`
+    toggleBtn.addEventListener('click', () => {
+      state.showArchivedSessions = !state.showArchivedSessions
+      renderManagedSessions()
+    })
+    toggleEl.appendChild(toggleBtn)
+    container.appendChild(toggleEl)
+  }
+
+  sortedSessions.forEach((session, index) => {
     const el = document.createElement('div')
     el.className = 'session-item'
+    el.dataset.sessionId = session.id // For targeted DOM updates (e.g., token updates)
     if (session.id === state.selectedManagedSession) {
       el.classList.add('active')
     }
+    if (session.pinned) {
+      el.classList.add('pinned')
+    }
+    if (session.archived) {
+      el.classList.add('archived')
+    }
+
+    // Enable drag for reordering
+    el.draggable = true
+    el.addEventListener('dragstart', (e) => {
+      state.draggingSessionId = session.id
+      el.classList.add('dragging')
+      e.dataTransfer?.setData('text/plain', session.id)
+    })
+    el.addEventListener('dragend', () => {
+      state.draggingSessionId = null
+      el.classList.remove('dragging')
+    })
+    el.addEventListener('dragover', (e) => {
+      e.preventDefault()
+      if (state.draggingSessionId && state.draggingSessionId !== session.id) {
+        el.classList.add('drag-over')
+      }
+    })
+    el.addEventListener('dragleave', () => {
+      el.classList.remove('drag-over')
+    })
+    el.addEventListener('drop', (e) => {
+      e.preventDefault()
+      el.classList.remove('drag-over')
+      if (state.draggingSessionId && state.draggingSessionId !== session.id) {
+        reorderSession(state.draggingSessionId, session.id)
+      }
+    })
 
     // Check if session needs attention
     const needsAttention = state.attentionSystem?.needsAttention(session.id) ?? false
@@ -223,11 +396,11 @@ function renderManagedSessions(): void {
 
     const statusClass = session.status
     const hotkey = index < 6 ? getSessionKeybind(index) : '' // 1-6 shown in UI
+    // Implicit sessions (external Claude) can't be renamed/deleted/restarted via tmux
+    const isImplicit = session.implicit === true
 
     // Time since last activity (needed for detail line)
-    const lastActive = session.lastActivity
-      ? formatTimeAgo(session.lastActivity)
-      : ''
+    const lastActive = session.lastActivity ? formatTimeAgo(session.lastActivity) : ''
 
     // Build detail line with status and project
     const projectName = session.cwd ? session.cwd.split('/').pop() : ''
@@ -243,41 +416,68 @@ function renderManagedSessions(): void {
     } else {
       detail = projectName ? `📁 ${projectName}` : 'Ready'
     }
-    const detailClass = session.status === 'working' ? 'session-detail working'
-      : session.status === 'waiting' ? 'session-detail attention'
-      : needsAttention ? 'session-detail attention'
-      : 'session-detail'
+    const detailClass =
+      session.status === 'working'
+        ? 'session-detail working'
+        : session.status === 'waiting'
+          ? 'session-detail attention'
+          : needsAttention
+            ? 'session-detail attention'
+            : 'session-detail'
 
     // Get last prompt for this session (via claudeSessionId)
-    const lastPrompt = session.claudeSessionId ? state.lastPrompts.get(session.claudeSessionId) : null
-    const truncatedPrompt = lastPrompt
-      ? (lastPrompt.length > 35 ? lastPrompt.slice(0, 32) + '...' : lastPrompt)
+    const lastPrompt = session.claudeSessionId
+      ? state.lastPrompts.get(session.claudeSessionId)
       : null
+    const truncatedPrompt = lastPrompt
+      ? lastPrompt.length > 35
+        ? lastPrompt.slice(0, 32) + '...'
+        : lastPrompt
+      : null
+
+    // Token display (if available)
+    const tokenDisplay = session.tokens
+      ? `<div class="session-tokens">⚡ ${formatTokens(session.tokens.current)}</div>`
+      : ''
 
     // Build detailed tooltip
     const tooltipParts = [
       `Name: ${session.name}`,
       `Status: ${session.status}`,
-      `tmux: ${session.tmuxSession}`,
-      session.claudeSessionId ? `Claude ID: ${session.claudeSessionId.slice(0, 12)}...` : 'Not linked yet',
+      session.implicit ? '🔗 External Claude (no tmux control)' : `tmux: ${session.tmuxSession}`,
+      session.claudeSessionId
+        ? `Claude ID: ${session.claudeSessionId.slice(0, 12)}...`
+        : 'Not linked yet',
       session.cwd ? `Dir: ${session.cwd}` : '',
       session.lastActivity ? `Last active: ${new Date(session.lastActivity).toLocaleString()}` : '',
+      session.tokens
+        ? `Tokens: ${session.tokens.current.toLocaleString()} current, ${session.tokens.cumulative.toLocaleString()} total`
+        : '',
       lastPrompt ? `Last prompt: ${lastPrompt}` : '',
     ].filter(Boolean)
     el.title = tooltipParts.join('\n')
+
+    // Build pinned indicator
+    const pinnedIndicator = session.pinned ? '<span class="session-pin-indicator">📌</span>' : ''
 
     el.innerHTML = `
       ${hotkey ? `<div class="session-hotkey">${hotkey}</div>` : ''}
       <div class="session-status ${statusClass}"></div>
       <div class="session-info">
-        <div class="session-name">${escapeHtml(session.name)}</div>
+        <div class="session-name">
+          ${pinnedIndicator}${escapeHtml(session.name)}
+          ${isImplicit ? '<span class="session-badge external" title="External Claude session (no tmux control)">ext</span>' : ''}
+        </div>
         <div class="${detailClass}">${detail}${!needsAttention && session.status !== 'offline' && lastActive ? ` · ${lastActive}` : ''}</div>
+        ${tokenDisplay}
         ${truncatedPrompt ? `<div class="session-prompt">💬 ${escapeHtml(truncatedPrompt)}</div>` : ''}
       </div>
       <div class="session-actions">
-        ${session.status === 'offline' ? `<button class="restart-btn" title="Restart session">🔄</button>` : ''}
-        <button class="rename-btn" title="Rename">✏️</button>
-        <button class="delete-btn" title="Delete">🗑️</button>
+        <button class="pin-btn" title="${session.pinned ? 'Unpin' : 'Pin to top'}">${session.pinned ? '📍' : '📌'}</button>
+        <button class="archive-btn" title="${session.archived ? 'Unarchive' : 'Archive'}">${session.archived ? '📤' : '📦'}</button>
+        ${session.status === 'offline' && !isImplicit ? `<button class="restart-btn" title="Restart session">🔄</button>` : ''}
+        ${!isImplicit ? `<button class="rename-btn" title="Rename">✏️</button>` : ''}
+        <button class="delete-btn" title="${isImplicit ? 'Remove from list' : 'Delete'}">🗑️</button>
       </div>
     `
 
@@ -300,7 +500,10 @@ function renderManagedSessions(): void {
     // Delete button
     el.querySelector('.delete-btn')?.addEventListener('click', (e) => {
       e.stopPropagation()
-      if (confirm(`Delete session "${session.name}"?`)) {
+      const confirmMsg = isImplicit
+        ? `Remove "${session.name}" from the list? (This won't affect the external Claude session)`
+        : `Delete session "${session.name}"?`
+      if (confirm(confirmMsg)) {
         deleteManagedSession(session.id)
       }
     })
@@ -311,8 +514,33 @@ function renderManagedSessions(): void {
       restartManagedSession(session.id, session.name)
     })
 
+    // Pin button
+    el.querySelector('.pin-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation()
+      togglePinSession(session.id, !session.pinned)
+    })
+
+    // Archive button
+    el.querySelector('.archive-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation()
+      toggleArchiveSession(session.id, !session.archived)
+    })
+
     container.appendChild(el)
   })
+
+  // Add "+ New" button at the end of the grid
+  const newBtn = document.createElement('div')
+  newBtn.className = 'session-item new-session-card'
+  newBtn.innerHTML = `
+    <div class="session-icon">➕</div>
+    <div class="session-info">
+      <div class="session-name">New Session</div>
+      <div class="session-detail">Alt+N</div>
+    </div>
+  `
+  newBtn.addEventListener('click', () => openNewSessionModal())
+  container.appendChild(newBtn)
 }
 
 /**
@@ -333,7 +561,7 @@ function selectManagedSession(sessionId: string | null): void {
 
   // Update feed filter to show only this session's events (or all if null)
   if (sessionId) {
-    const session = state.managedSessions.find(s => s.id === sessionId)
+    const session = state.managedSessions.find((s) => s.id === sessionId)
     // Filter by claudeSessionId if available, otherwise show nothing (session has no events yet)
     state.feedManager?.setFilter(session?.claudeSessionId ?? '__none__')
 
@@ -343,7 +571,7 @@ function selectManagedSession(sessionId: string | null): void {
       focusSession(session.claudeSessionId)
     }
   } else {
-    state.feedManager?.setFilter(null)  // Show all sessions
+    state.feedManager?.setFilter(null) // Show all sessions
 
     // Switch to overview mode showing all zones
     if (state.scene) {
@@ -365,12 +593,6 @@ function selectManagedSession(sessionId: string | null): void {
 /**
  * Create a new managed session
  */
-interface SessionFlags {
-  continue?: boolean
-  skipPermissions?: boolean
-  chrome?: boolean
-}
-
 async function createManagedSession(
   name?: string,
   cwd?: string,
@@ -443,7 +665,10 @@ async function renameManagedSession(sessionId: string, name: string): Promise<vo
 /**
  * Save zone position for a managed session (persists grid layout)
  */
-async function saveZonePosition(sessionId: string, position: { q: number; r: number }): Promise<void> {
+async function saveZonePosition(
+  sessionId: string,
+  position: { q: number; r: number }
+): Promise<void> {
   const data = await sessionAPI.saveZonePosition(sessionId, position)
   if (!data.ok) {
     console.error('Failed to save zone position:', data.error)
@@ -506,13 +731,69 @@ async function restartManagedSession(sessionId: string, sessionName: string): Pr
 /**
  * Send a prompt to the selected managed session
  */
-async function sendPromptToManagedSession(prompt: string, sessionId?: string): Promise<{ ok: boolean; error?: string }> {
+async function sendPromptToManagedSession(
+  prompt: string,
+  sessionId?: string
+): Promise<{ ok: boolean; error?: string }> {
   const targetSession = sessionId ?? state.selectedManagedSession
   if (!targetSession) {
     return { ok: false, error: 'No session selected' }
   }
 
   return sessionAPI.sendPrompt(targetSession, prompt)
+}
+
+/**
+ * Toggle pin status for a session
+ */
+async function togglePinSession(sessionId: string, pinned: boolean): Promise<void> {
+  const data = await sessionAPI.updateSession(sessionId, { pinned })
+  if (!data.ok) {
+    console.error('Failed to pin/unpin session:', data.error)
+  }
+  // Update will be broadcast via WebSocket
+}
+
+/**
+ * Toggle archive status for a session
+ */
+async function toggleArchiveSession(sessionId: string, archived: boolean): Promise<void> {
+  const data = await sessionAPI.updateSession(sessionId, { archived })
+  if (!data.ok) {
+    console.error('Failed to archive/unarchive session:', data.error)
+  }
+  // If archiving the selected session, clear selection
+  if (archived && state.selectedManagedSession === sessionId) {
+    selectManagedSession(null)
+  }
+  // Update will be broadcast via WebSocket
+}
+
+/**
+ * Reorder a session by placing it before another session
+ */
+async function reorderSession(draggedId: string, targetId: string): Promise<void> {
+  // Find the target session's sortOrder
+  const targetSession = state.managedSessions.find((s) => s.id === targetId)
+  const draggedSession = state.managedSessions.find((s) => s.id === draggedId)
+  if (!targetSession || !draggedSession) return
+
+  // Calculate new sortOrder: place dragged session just before target
+  // Simple approach: give it a sortOrder slightly less than target
+  const targetOrder = targetSession.sortOrder ?? Infinity
+  const newOrder = targetOrder - 0.001
+
+  // If they're in different pin groups, match the pin status too
+  const updates: { sortOrder: number; pinned?: boolean } = { sortOrder: newOrder }
+  if (targetSession.pinned !== draggedSession.pinned) {
+    updates.pinned = targetSession.pinned
+  }
+
+  const data = await sessionAPI.updateSession(draggedId, updates)
+  if (!data.ok) {
+    console.error('Failed to reorder session:', data.error)
+  }
+  // Update will be broadcast via WebSocket
 }
 
 // ============================================================================
@@ -527,7 +808,7 @@ function goToNextAttention(): void {
   if (!session) return
 
   // Select and focus
-  state.userChangedCamera = true  // User intentionally chose this view
+  state.userChangedCamera = true // User intentionally chose this view
   selectManagedSession(session.id)
   if (session.claudeSessionId && state.scene) {
     state.scene.focusZone(session.claudeSessionId)
@@ -584,6 +865,46 @@ function setupManagedSessions(): void {
   const cancelBtn = document.getElementById('modal-cancel')
   const createBtn = document.getElementById('modal-create')
 
+  // Session type tabs
+  const claudeTab = modal?.querySelector(
+    '.session-type-tab[data-type="claude"]'
+  ) as HTMLButtonElement
+  const opencodeTab = modal?.querySelector(
+    '.session-type-tab[data-type="opencode"]'
+  ) as HTMLButtonElement
+  const claudeOptions = document.getElementById('claude-options')
+  const opencodeOptions = document.getElementById('opencode-options')
+  const opencodeModelField = document.getElementById('opencode-model-field')
+
+  const opencodeState = setupNewSessionModal(modal!, {
+    onClaudeSession: (name, cwd, flags) => {
+      createManagedSession(name, cwd, flags, currentModalHint ?? undefined, `pending-${Date.now()}`)
+      closeModal()
+    },
+    onOpenCodeSession: async (data) => {
+      await createOpenCodeSession(data.name, data.cwd, currentModalHint)
+      closeModal()
+    },
+  })
+
+  // Session type description elements
+  const claudeDescription = modal?.querySelector('.session-type-description.claude')
+  const opencodeDescription = document.querySelector('.session-type-description.opencode')
+
+  // Update session type descriptions when tabs are clicked
+  const updateSessionTypeDescriptions = (type: 'claude' | 'opencode'): void => {
+    if (type === 'claude') {
+      claudeDescription?.classList.add('show')
+      opencodeDescription?.classList.remove('show')
+    } else {
+      claudeDescription?.classList.remove('show')
+      opencodeDescription?.classList.add('show')
+    }
+  }
+
+  // Initialize descriptions
+  updateSessionTypeDescriptions('claude')
+
   // Default cwd will be set by fetchServerInfo()
 
   // Setup directory autocomplete
@@ -604,7 +925,7 @@ function setupManagedSessions(): void {
             // Check for duplicate names and add suffix if needed
             let name = basename
             let suffix = 1
-            while (state.managedSessions.some(s => s.name === name)) {
+            while (state.managedSessions.some((s) => s.name === name)) {
               suffix++
               name = `${basename} ${suffix}`
             }
@@ -621,53 +942,107 @@ function setupManagedSessions(): void {
     })
   }
 
+  // Toggle worktree hint visibility when checkbox changes
+  const worktreeCheck = document.getElementById('session-opt-worktree') as HTMLInputElement
+  const worktreeHint = document.getElementById('worktree-hint')
+  if (worktreeCheck && worktreeHint) {
+    worktreeCheck.addEventListener('change', () => {
+      worktreeHint.style.display = worktreeCheck.checked ? 'block' : 'none'
+    })
+  }
+
   const closeModal = (): void => {
     modal?.classList.remove('visible')
-    currentModalHint = null  // Clear hint when modal closes
+    currentModalHint = null // Clear hint when modal closes
   }
 
   const handleCreate = (): void => {
     const name = nameInput?.value.trim() || undefined
     const cwd = cwdInput?.value.trim() || undefined
 
-    // Read flag checkboxes
-    const continueCheck = document.getElementById('session-opt-continue') as HTMLInputElement
-    const skipPermsCheck = document.getElementById('session-opt-skip-perms') as HTMLInputElement
-    const chromeCheck = document.getElementById('session-opt-chrome') as HTMLInputElement
-
-    const flags: SessionFlags = {
-      continue: continueCheck?.checked ?? true,
-      skipPermissions: skipPermsCheck?.checked ?? true,
-      chrome: chromeCheck?.checked ?? false,
-    }
-
     // Capture hint before closing modal (closeModal clears it)
     const hintPosition = currentModalHint
 
-    // Create pending zone immediately for visual feedback
-    const pendingId = `pending-${Date.now()}`
-    if (state.scene) {
-      state.scene.createPendingZone(pendingId, hintPosition ?? undefined)
+    if (opencodeState.sessionType === 'opencode') {
+      // Validate OpenCode session requires provider selection
+      const modalState = opencodeState.getState()
+      const providerId = modalState.providerSelect?.getValue()
+      if (!providerId) {
+        alert('Please select a provider for OpenCode session')
+        return
+      }
+
+      // Create OpenCode session
+      createOpenCodeSession(name, cwd, hintPosition)
+    } else {
+      // Read flag checkboxes and selects
+      const modelSelect = document.getElementById('session-opt-model') as HTMLSelectElement
+      const thinkingCheck = document.getElementById('session-opt-thinking') as HTMLInputElement
+      const continueCheck = document.getElementById('session-opt-continue') as HTMLInputElement
+      const skipPermsCheck = document.getElementById('session-opt-skip-perms') as HTMLInputElement
+      const chromeCheck = document.getElementById('session-opt-chrome') as HTMLInputElement
+      const worktreeCheck = document.getElementById('session-opt-worktree') as HTMLInputElement
+
+      const flags: SessionFlags = {
+        model: modelSelect?.value || undefined,
+        thinking: thinkingCheck?.checked ?? false,
+        continue: continueCheck?.checked ?? true,
+        skipPermissions: skipPermsCheck?.checked ?? true,
+        chrome: chromeCheck?.checked ?? false,
+        worktree: worktreeCheck?.checked ?? false,
+      }
+
+      // Create Claude session
+      createManagedSession(name, cwd, flags, hintPosition ?? undefined, `pending-${Date.now()}`)
     }
 
-    // Set timeout to show troubleshooting modal if zone doesn't start
-    const timeoutId = setTimeout(() => {
-      // Check if this pending zone still exists (wasn't cleaned up)
-      for (const [, pId] of pendingZonesToCleanup) {
-        if (pId === pendingId) {
-          showZoneTimeoutModal()
-          break
-        }
-      }
-      pendingZoneTimeouts.delete(pendingId)
-    }, ZONE_CREATION_TIMEOUT)
-    pendingZoneTimeouts.set(pendingId, timeoutId)
-
-    // Play confirm sound
-    soundManager.play('modal_confirm')
-
     closeModal()
-    createManagedSession(name, cwd, flags, hintPosition ?? undefined, pendingId)
+  }
+
+  // Create OpenCode session directly
+  const createOpenCodeSession = async (
+    name: string | undefined,
+    cwd: string | undefined,
+    hintPosition: { x: number; z: number } | null
+  ): Promise<void> => {
+    const modalState = opencodeState.getState()
+    const providerId = modalState.providerSelect?.getValue() ?? null
+    const modelId = modalState.modelSelect?.getValue() ?? null
+
+    try {
+      const response = await fetch('/sessions/opencode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name,
+          cwd,
+          providerID: providerId ?? undefined,
+          modelID: modelId ?? undefined,
+        }),
+      })
+
+      const data = await response.json()
+
+      if (!data.ok) {
+        alert(`Failed to create OpenCode session: ${data.error}`)
+        return
+      }
+
+      // Create pending zone for visual feedback
+      const pendingId = `pending-${Date.now()}`
+      if (state.scene && hintPosition) {
+        state.scene.createPendingZone(pendingId, hintPosition)
+      }
+
+      // Store hint for when zone appears
+      if (data.session?.name && hintPosition) {
+        pendingZoneHints.set(data.session.name, hintPosition)
+        pendingZonesToCleanup.set(data.session.name, pendingId)
+      }
+    } catch (error) {
+      console.error('Failed to create OpenCode session:', error)
+      alert('Failed to create OpenCode session')
+    }
   }
 
   const handleCancel = (): void => {
@@ -758,7 +1133,7 @@ function handleContextMenuAction(action: string, context: ContextMenuContext): v
  */
 function showZoneInfo(sessionId: string): void {
   // Find the managed session
-  const managed = state.managedSessions.find(s => s.claudeSessionId === sessionId)
+  const managed = state.managedSessions.find((s) => s.claudeSessionId === sessionId)
   if (!managed) {
     console.warn('No managed session found for zone:', sessionId)
     return
@@ -779,7 +1154,7 @@ function showZoneInfo(sessionId: string): void {
  */
 function showZoneCommand(sessionId: string): void {
   // Find the managed session
-  const managed = state.managedSessions.find(s => s.claudeSessionId === sessionId)
+  const managed = state.managedSessions.find((s) => s.claudeSessionId === sessionId)
   if (!managed) {
     console.warn('No managed session found for zone:', sessionId)
     return
@@ -833,7 +1208,7 @@ async function createTextTileAtHex(hex: { q: number; r: number }): Promise<void>
  * Edit an existing text tile
  */
 async function editTextTile(tileId: string): Promise<void> {
-  const tile = state.scene?.getTextTiles().find(t => t.id === tileId)
+  const tile = state.scene?.getTextTiles().find((t) => t.id === tileId)
   if (!tile) return
 
   const text = await showTextLabelModal({
@@ -872,9 +1247,7 @@ async function deleteTextTile(tileId: string): Promise<void> {
  */
 async function deleteZoneBySessionId(zoneId: string): Promise<void> {
   // Find the managed session for this zone
-  const managedSession = state.managedSessions.find(
-    s => s.claudeSessionId === zoneId
-  )
+  const managedSession = state.managedSessions.find((s) => s.claudeSessionId === zoneId)
 
   if (!managedSession) {
     console.warn('No managed session found for zone:', zoneId)
@@ -906,11 +1279,11 @@ function setupClickToPrompt(): void {
 
   // Track mousedown position to distinguish clicks from drags
   let mouseDownPos: { x: number; y: number } | null = null
-  const CLICK_THRESHOLD = 5  // pixels - if moved more than this, it's a drag
+  const CLICK_THRESHOLD = 5 // pixels - if moved more than this, it's a drag
 
   // Draw mode drag painting state
   let isDrawModeDragging = false
-  const paintedThisDrag = new Set<string>()  // Track hexes painted during current drag
+  const paintedThisDrag = new Set<string>() // Track hexes painted during current drag
 
   // Debounced save for hex art persistence (includes zone elevations)
   let hexArtSaveTimer: ReturnType<typeof setTimeout> | null = null
@@ -923,8 +1296,10 @@ function setupClickToPrompt(): void {
       localStorage.setItem('vibecraft-hexart', JSON.stringify(hexes))
       localStorage.setItem('vibecraft-zone-elevations', JSON.stringify(zoneElevations))
       const elevCount = Object.keys(zoneElevations).length
-      console.log(`Saved ${hexes.length} painted hexes and ${elevCount} zone elevations to localStorage`)
-    }, 500)  // Debounce 500ms
+      console.log(
+        `Saved ${hexes.length} painted hexes and ${elevCount} zone elevations to localStorage`
+      )
+    }, 500) // Debounce 500ms
   }
 
   // Helper to paint with brush size
@@ -1023,12 +1398,12 @@ function setupClickToPrompt(): void {
       // Check both floor and painted hexes (for painting on top of existing)
       const floorIntersects = raycaster.intersectObject(state.scene.worldFloor)
       const paintedHexMeshes = state.scene.getPaintedHexMeshes()
-      const paintedIntersects = paintedHexMeshes.length > 0
-        ? raycaster.intersectObjects(paintedHexMeshes)
-        : []
+      const paintedIntersects =
+        paintedHexMeshes.length > 0 ? raycaster.intersectObjects(paintedHexMeshes) : []
 
-      const allIntersects = [...floorIntersects, ...paintedIntersects]
-        .sort((a, b) => a.distance - b.distance)
+      const allIntersects = [...floorIntersects, ...paintedIntersects].sort(
+        (a, b) => a.distance - b.distance
+      )
 
       if (allIntersects.length > 0) {
         const point = allIntersects[0].point
@@ -1071,7 +1446,7 @@ function setupClickToPrompt(): void {
     for (const [sessionId, zone] of state.scene.zones) {
       const intersects = raycaster.intersectObject(zone.group, true)
       if (intersects.length > 0) {
-        state.userChangedCamera = true  // User clicked to select
+        state.userChangedCamera = true // User clicked to select
         state.scene!.focusZone(sessionId)
         focusSession(sessionId)
 
@@ -1081,7 +1456,7 @@ function setupClickToPrompt(): void {
         }
 
         // Select the managed session if linked, otherwise clear selection
-        const managed = state.managedSessions.find(s => s.claudeSessionId === sessionId)
+        const managed = state.managedSessions.find((s) => s.claudeSessionId === sessionId)
         if (managed) {
           selectManagedSession(managed.id)
           state.attentionSystem?.remove(managed.id)
@@ -1098,7 +1473,7 @@ function setupClickToPrompt(): void {
     for (const [sessionId, session] of state.sessions) {
       const intersects = raycaster.intersectObject(session.claude.mesh, true)
       if (intersects.length > 0) {
-        state.userChangedCamera = true  // User clicked to select
+        state.userChangedCamera = true // User clicked to select
         state.scene!.focusZone(sessionId)
         focusSession(sessionId)
 
@@ -1107,7 +1482,7 @@ function setupClickToPrompt(): void {
           soundManager.play('focus')
         }
 
-        const managed = state.managedSessions.find(s => s.claudeSessionId === sessionId)
+        const managed = state.managedSessions.find((s) => s.claudeSessionId === sessionId)
         if (managed) {
           selectManagedSession(managed.id)
           state.attentionSystem?.remove(managed.id)
@@ -1126,13 +1501,13 @@ function setupClickToPrompt(): void {
       // Check both floor and painted hexes (painted hexes block floor raycast)
       const floorIntersects = raycaster.intersectObject(state.scene.worldFloor)
       const paintedHexMeshes = state.scene.getPaintedHexMeshes()
-      const paintedIntersects = paintedHexMeshes.length > 0
-        ? raycaster.intersectObjects(paintedHexMeshes)
-        : []
+      const paintedIntersects =
+        paintedHexMeshes.length > 0 ? raycaster.intersectObjects(paintedHexMeshes) : []
 
       // Use whichever hit is closest (painted hex is usually on top of floor)
-      const allIntersects = [...floorIntersects, ...paintedIntersects]
-        .sort((a, b) => a.distance - b.distance)
+      const allIntersects = [...floorIntersects, ...paintedIntersects].sort(
+        (a, b) => a.distance - b.distance
+      )
 
       if (allIntersects.length > 0) {
         const point = allIntersects[0].point
@@ -1179,14 +1554,14 @@ function setupClickToPrompt(): void {
   // Right-click handler for zones (delete menu)
   state.scene.renderer.domElement.addEventListener('contextmenu', (event) => {
     if (!state.scene) return
-    event.preventDefault()  // Prevent browser context menu
+    event.preventDefault() // Prevent browser context menu
 
     raycastFromMouse(event)
     const sessionId = findClickedZone()
 
     if (sessionId) {
       // Find the managed session name for display
-      const managed = state.managedSessions.find(s => s.claudeSessionId === sessionId)
+      const managed = state.managedSessions.find((s) => s.claudeSessionId === sessionId)
       const zoneName = managed?.name || sessionId.slice(0, 8)
 
       // Show context menu with command, info, and delete options
@@ -1242,7 +1617,7 @@ function setupDevPanel(): void {
   if (!devPanel || !animationsContainer) return
 
   // Helper to get target Claude
-  const getTargetClaude = (): InstanceType<typeof Claude> | null => {
+  const getTargetClaude = (): ICharacter | null => {
     if (state.focusedSessionId) {
       const claude = state.sessions.get(state.focusedSessionId)?.claude
       if (claude) return claude
@@ -1255,7 +1630,7 @@ function setupDevPanel(): void {
 
   // We need to wait for a session to exist to get the behavior names
   const checkForSession = () => {
-    let claude: InstanceType<typeof Claude> | null = null
+    let claude: ICharacter | null = null
     for (const session of state.sessions.values()) {
       claude = session.claude
       break
@@ -1274,16 +1649,18 @@ function setupDevPanel(): void {
     idleHeader.textContent = 'Idle'
     animationsContainer.appendChild(idleHeader)
 
-    const behaviors = claude.getIdleBehaviorNames()
+    // Dev panel uses Claude-specific methods (cast for dev-only functionality)
+    const claudeRef = claude as Claude
+    const behaviors = claudeRef.getIdleBehaviorNames()
     for (const name of behaviors) {
       const btn = document.createElement('button')
       btn.className = 'dev-anim-btn'
       btn.textContent = name
       btn.addEventListener('click', () => {
-        const target = getTargetClaude()
+        const target = getTargetClaude() as Claude | null
         if (target) {
           target.playIdleBehavior(name)
-          document.querySelectorAll('.dev-anim-btn').forEach(b => b.classList.remove('playing'))
+          document.querySelectorAll('.dev-anim-btn').forEach((b) => b.classList.remove('playing'))
           btn.classList.add('playing')
           setTimeout(() => btn.classList.remove('playing'), 2000)
         }
@@ -1297,22 +1674,36 @@ function setupDevPanel(): void {
     workingHeader.textContent = 'Working (by station)'
     animationsContainer.appendChild(workingHeader)
 
-    const stations = claude.getWorkingBehaviorStations()
-    for (const station of stations) {
-      const btn = document.createElement('button')
-      btn.className = 'dev-anim-btn dev-anim-btn-working'
-      btn.textContent = station
-      btn.addEventListener('click', () => {
-        const target = getTargetClaude()
-        if (target) {
-          target.playWorkingBehavior(station)
-          document.querySelectorAll('.dev-anim-btn').forEach(b => b.classList.remove('playing'))
-          btn.classList.add('playing')
-          // Working behaviors loop, so keep playing indicator longer
-          setTimeout(() => btn.classList.remove('playing'), 4000)
-        }
-      })
-      animationsContainer.appendChild(btn)
+    // Check if character has working behavior methods
+    const hasWorkingBehaviors = 'getWorkingBehaviorStations' in claude
+
+    if (hasWorkingBehaviors) {
+      const stations = (
+        claude as unknown as { getWorkingBehaviorStations: () => string[] }
+      ).getWorkingBehaviorStations()
+      for (const station of stations) {
+        const btn = document.createElement('button')
+        btn.className = 'dev-anim-btn dev-anim-btn-working'
+        btn.textContent = station
+        btn.addEventListener('click', () => {
+          const target = getTargetClaude()
+          if (target && 'playWorkingBehavior' in target) {
+            ;(target as { playWorkingBehavior: (station: string) => void }).playWorkingBehavior(
+              station
+            )
+            document.querySelectorAll('.dev-anim-btn').forEach((b) => b.classList.remove('playing'))
+            btn.classList.add('playing')
+            // Working behaviors loop, so keep playing indicator longer
+            setTimeout(() => btn.classList.remove('playing'), 4000)
+          }
+        })
+        animationsContainer.appendChild(btn)
+      }
+    } else {
+      const noBehaviors = document.createElement('div')
+      noBehaviors.className = 'dev-section-empty'
+      noBehaviors.textContent = 'No working behaviors available for this character'
+      animationsContainer.appendChild(noBehaviors)
     }
 
     // --- Stop Button ---
@@ -1323,7 +1714,7 @@ function setupDevPanel(): void {
       const target = getTargetClaude()
       if (target) {
         target.setState('idle')
-        document.querySelectorAll('.dev-anim-btn').forEach(b => b.classList.remove('playing'))
+        document.querySelectorAll('.dev-anim-btn').forEach((b) => b.classList.remove('playing'))
       }
     })
     animationsContainer.appendChild(stopBtn)
@@ -1339,11 +1730,15 @@ function setupDevPanel(): void {
 /**
  * Get or create a session for a given sessionId
  * Returns null if the session can't be linked to a managed session
+ * If an unlinked session arrives, creates an implicit session on the server
  */
 /** Map Claude sessionIds to managed session IDs */
 const claudeToManagedLink = new Map<string, string>()
 
-function getOrCreateSession(sessionId: string): SessionState | null {
+/** Track pending implicit session creations to avoid duplicate requests */
+const pendingImplicitCreations = new Set<string>()
+
+function getOrCreateSession(sessionId: string, eventCwd?: string): SessionState | null {
   let session = state.sessions.get(sessionId)
   if (session) return session
 
@@ -1351,18 +1746,41 @@ function getOrCreateSession(sessionId: string): SessionState | null {
     throw new Error('Scene not initialized')
   }
 
-  // Check if this session can be linked to a managed session
-  // Only create zones for sessions that are linked or can be linked
-  const canLink = canLinkToManagedSession(sessionId)
-  if (!canLink) {
-    // Unlinked session - don't create a zone for it
-    console.log(`Ignoring unlinked session ${sessionId.slice(0, 8)} (no matching managed session)`)
-    return null
-  }
+  // Try to link to an existing managed session first
+  let linkedManagedSession = tryLinkToSession(sessionId)
 
-  // Try to link to a recently-created managed session FIRST
-  // (so we can get the hint position from it)
-  const linkedManagedSession = tryLinkToManagedSession(sessionId)
+  // If no existing managed session, check if server needs to create an implicit one
+  if (!linkedManagedSession) {
+    // Check if this session is already known to any managed session (including implicit ones)
+    const alreadyKnown = state.managedSessions.some((m) => m.claudeSessionId === sessionId)
+    if (!alreadyKnown) {
+      // Unlinked external session - create an implicit session on the server
+      // The server will broadcast the new session, and subsequent events will link properly
+      if (!pendingImplicitCreations.has(sessionId)) {
+        pendingImplicitCreations.add(sessionId)
+        console.log(`Creating implicit session for external Claude ${sessionId.slice(0, 8)}`)
+        sessionAPI.createImplicitSession(sessionId, eventCwd).then((result) => {
+          pendingImplicitCreations.delete(sessionId)
+          if (!result.ok) {
+            console.error(`Failed to create implicit session: ${result.error}`)
+          }
+          // Server will broadcast sessions, which will trigger zone creation
+        })
+      }
+      return null
+    }
+    // Session is known (from server broadcast) but not yet linked locally
+    // Try to find and link it
+    const managed = state.managedSessions.find((m) => m.claudeSessionId === sessionId)
+    if (managed) {
+      claudeToManagedLink.set(sessionId, managed.id)
+      linkedManagedSession = managed
+    } else {
+      // Shouldn't happen, but handle gracefully
+      console.log(`Session ${sessionId.slice(0, 8)} known but not found, waiting...`)
+      return null
+    }
+  }
 
   // Look up hint position: first check saved zone position, then pending hints
   let hintPosition: { x: number; z: number } | undefined
@@ -1372,7 +1790,10 @@ function getOrCreateSession(sessionId: string): SessionState | null {
       // Convert hex coords back to cartesian for hint
       const cartesian = state.scene.hexGrid.axialToCartesian(linkedManagedSession.zonePosition)
       hintPosition = { x: cartesian.x, z: cartesian.z }
-      console.log(`Restoring zone position for "${linkedManagedSession.name}" at hex`, linkedManagedSession.zonePosition)
+      console.log(
+        `Restoring zone position for "${linkedManagedSession.name}" at hex`,
+        linkedManagedSession.zonePosition
+      )
     } else {
       // Fall back to pending hints (from modal click)
       hintPosition = pendingZoneHints.get(linkedManagedSession.name)
@@ -1384,6 +1805,9 @@ function getOrCreateSession(sessionId: string): SessionState | null {
 
   // Create zone in the 3D scene with direction-aware placement
   const zone = state.scene.createZone(sessionId, { hintPosition })
+
+  // Track zone creation time for grace period protection
+  zoneCreationTimes.set(sessionId, Date.now())
 
   // Clean up pending zone now that real zone exists
   if (linkedManagedSession) {
@@ -1407,10 +1831,16 @@ function getOrCreateSession(sessionId: string): SessionState | null {
 
   if (linkedManagedSession) {
     // Update the zone label with the managed session name and keybind
+    // Use projectName for display, branch from gitStatus
     const keybindIndex = state.managedSessions.indexOf(linkedManagedSession)
     const keybind = keybindIndex >= 0 ? getSessionKeybind(keybindIndex) : undefined
-    state.scene.updateZoneLabel(sessionId, linkedManagedSession.name, keybind)
-    console.log(`Linked Claude session ${sessionId.slice(0, 8)} to "${linkedManagedSession.name}"`)
+    const labelName = linkedManagedSession.projectName || linkedManagedSession.name
+    const branch = linkedManagedSession.gitStatus?.branch
+    state.scene.updateZoneLabel(sessionId, labelName, keybind, branch)
+    const sessionType = linkedManagedSession.sessionType === 'opencode' ? 'OpenCode' : 'Claude'
+    console.log(
+      `Linked ${sessionType} session ${sessionId.slice(0, 8)} to "${linkedManagedSession.name}"`
+    )
 
     // Save zone position to server if not already saved
     if (!linkedManagedSession.zonePosition) {
@@ -1421,23 +1851,26 @@ function getOrCreateSession(sessionId: string): SessionState | null {
     }
   }
 
-  // Create Claude with matching color, positioned at zone center
-  const claude = new Claude(state.scene, {
-    color: zone.color,
+  // Create character with matching color, positioned at zone center
+  // OpenCode sessions get special indigo/purple colors
+  const isOpenCode = linkedManagedSession?.sessionType === 'opencode'
+  const character = createCharacter(state.scene, {
+    color: isOpenCode ? 0x6366f1 : zone.color, // OpenCode indigo or zone color
+    statusColor: isOpenCode ? 0x8b5cf6 : undefined, // OpenCode purple accent
     startStation: 'center',
   })
 
-  // Position Claude at the zone's center station
+  // Position character at the zone's center station
   const centerStation = zone.stations.get('center')
   if (centerStation) {
-    claude.mesh.position.copy(centerStation.position)
+    character.mesh.position.copy(centerStation.position)
   }
 
   // Create subagent manager
   const subagents = new SubagentManager(state.scene)
 
   session = {
-    claude,
+    claude: character as Claude,
     subagents,
     zone,
     color: zone.color,
@@ -1449,7 +1882,9 @@ function getOrCreateSession(sessionId: string): SessionState | null {
   }
 
   state.sessions.set(sessionId, session)
-  console.log(`Created session ${sessionId.slice(0, 8)} (color: #${zone.color.toString(16)}, position: ${zone.position.x}, ${zone.position.z})`)
+  console.log(
+    `Created session ${sessionId.slice(0, 8)} (color: #${zone.color.toString(16)}, position: ${zone.position.x}, ${zone.position.z})`
+  )
 
   // Focus on first session
   if (state.sessions.size === 1) {
@@ -1460,50 +1895,145 @@ function getOrCreateSession(sessionId: string): SessionState | null {
   return session
 }
 
+// ============================================================================
+// Replay Mode
+// ============================================================================
+
 /**
- * Check if a Claude session can be linked to a managed session
- * Returns true if already linked or if there's a recently-created unlinked managed session
+ * Enter replay mode - fetch history and start replay
  */
-function canLinkToManagedSession(claudeSessionId: string): boolean {
-  // Already linked?
-  if (claudeToManagedLink.has(claudeSessionId)) {
-    return true
+async function enterReplayMode(): Promise<void> {
+  if (!state.scene || !state.timelineManager || !state.feedManager) {
+    console.error('Cannot enter replay mode: scene not initialized')
+    return
   }
 
-  // Is this session already known to a managed session?
-  for (const managed of state.managedSessions) {
-    if (managed.claudeSessionId === claudeSessionId) {
-      return true
+  // Already in replay mode
+  if (replayController.getState().mode !== 'live') {
+    console.warn('Already in replay mode')
+    return
+  }
+
+  // Fetch all history from server
+  try {
+    const response = await fetch(`${API_URL}/history`)
+    if (!response.ok) {
+      throw new Error(`Failed to fetch history: ${response.status}`)
     }
-  }
+    const events: ClaudeEvent[] = await response.json()
 
-  // Is there a recently-created unlinked managed session we can link to?
-  const now = Date.now()
-  const LINK_WINDOW_MS = 30_000 // 30 seconds
-  for (const managed of state.managedSessions) {
-    if (!managed.claudeSessionId) {
-      const age = now - managed.createdAt
-      if (age < LINK_WINDOW_MS) {
-        return true
-      }
+    if (events.length === 0) {
+      toast.info('No events to replay')
+      return
     }
-  }
 
-  return false
+    // Initialize replay scene manager if not already done
+    if (!state.replaySceneManager) {
+      state.replaySceneManager = new ReplaySceneManager(
+        state.scene,
+        // Type assertion: ICharacter is compatible with Claude for replay purposes
+        ((sessionId: string) => state.sessions.get(sessionId)) as any,
+        ((sessionId: string, cwd: string) => {
+          const result = getOrCreateSession(sessionId, cwd)
+          if (!result) throw new Error('Failed to create session')
+          return result
+        }) as any
+      )
+      state.replaySceneManager.setManagers(state.timelineManager, state.feedManager)
+    }
+
+    // Capture current scene state
+    state.replaySnapshot = state.replaySceneManager.captureSnapshot()
+
+    // Disconnect from live events
+    state.client?.disconnect()
+
+    // Reset scene for replay
+    state.replaySceneManager.resetForReplay()
+
+    // Clear timeline and feed
+    state.timelineManager.clear()
+    state.feedManager.clear()
+    state.sessions.clear()
+
+    // Start replay
+    replayController.enterReplay(events)
+
+    // Show replay controls
+    const replayPanel = document.getElementById('replay-panel')
+    if (replayPanel) {
+      replayPanel.classList.remove('hidden')
+    }
+
+    // Update UI
+    updateStatus(true, 'Replay Mode')
+    updateActivity('Replaying session history...')
+
+    console.log(`Entered replay mode with ${events.length} events`)
+    toast.success(`Replaying ${events.length} events`)
+  } catch (error) {
+    console.error('Failed to enter replay mode:', error)
+    toast.error('Failed to load history for replay')
+  }
 }
 
 /**
- * Try to link a Claude session to a managed session
+ * Exit replay mode - restore scene state and resume live
+ */
+function exitReplayMode(): void {
+  if (replayController.getState().mode === 'live') {
+    console.warn('Not in replay mode')
+    return
+  }
+
+  // Stop replay
+  replayController.exitReplay()
+
+  // Hide replay controls
+  const replayPanel = document.getElementById('replay-panel')
+  if (replayPanel) {
+    replayPanel.classList.add('hidden')
+  }
+
+  // Restore scene state if we have a snapshot
+  if (state.replaySnapshot && state.replaySceneManager && state.scene) {
+    // Clear replay state first
+    state.replaySceneManager.resetForReplay()
+    state.sessions.clear()
+
+    // Restore from snapshot
+    state.replaySceneManager.restoreSnapshot(state.replaySnapshot)
+    state.replaySnapshot = null
+  }
+
+  // Clear and reconnect
+  state.timelineManager?.clear()
+  state.feedManager?.clear()
+
+  // Reconnect to live events
+  if (state.client) {
+    state.client.connect()
+  }
+
+  // Update UI
+  updateActivity('Resumed live mode')
+
+  console.log('Exited replay mode, returned to live')
+  toast.success('Returned to live mode')
+}
+
+/**
+ * Try to link a session to a managed session
  * Uses timing: looks for unlinked managed sessions created in the last 30 seconds
  */
-function tryLinkToManagedSession(claudeSessionId: string): ManagedSession | null {
+function tryLinkToSession(sessionId: string): ManagedSession | null {
   const now = Date.now()
   const LINK_WINDOW_MS = 30_000 // 30 seconds
 
   // Check if already linked
-  if (claudeToManagedLink.has(claudeSessionId)) {
-    const managedId = claudeToManagedLink.get(claudeSessionId)!
-    return state.managedSessions.find(s => s.id === managedId) || null
+  if (claudeToManagedLink.has(sessionId)) {
+    const managedId = claudeToManagedLink.get(sessionId)!
+    return state.managedSessions.find((s) => s.id === managedId) || null
   }
 
   // Find unlinked managed sessions created recently
@@ -1515,11 +2045,11 @@ function tryLinkToManagedSession(claudeSessionId: string): ManagedSession | null
     const age = now - managed.createdAt
     if (age < LINK_WINDOW_MS) {
       // Link them!
-      claudeToManagedLink.set(claudeSessionId, managed.id)
-      managed.claudeSessionId = claudeSessionId
+      claudeToManagedLink.set(sessionId, managed.id)
+      managed.claudeSessionId = sessionId
 
       // Notify server about the link
-      linkSessionOnServer(managed.id, claudeSessionId)
+      linkSessionOnServer(managed.id, sessionId)
 
       return managed
     }
@@ -1536,8 +2066,35 @@ async function linkSessionOnServer(managedId: string, claudeSessionId: string): 
 }
 
 /**
+ * Create an implicit managed session for an external Claude instance.
+ * This allows unmanaged Claude sessions (started in a regular terminal) to get 3D zones.
+ */
+function createImplicitManagedSession(claudeSessionId: string, cwd?: string): ManagedSession {
+  const shortId = claudeSessionId.slice(0, 8)
+  const managed: ManagedSession = {
+    id: `implicit-${claudeSessionId}`,
+    name: `Claude ${shortId}`,
+    tmuxSession: '', // Unknown - not spawned by Vibecraft
+    status: 'working',
+    claudeSessionId,
+    createdAt: Date.now(),
+    lastActivity: Date.now(),
+    cwd: cwd || '~',
+  }
+  state.managedSessions.push(managed)
+  claudeToManagedLink.set(claudeSessionId, managed.id)
+
+  // Re-render sessions list to show the new implicit session
+  renderManagedSessions()
+
+  console.log(`Created implicit managed session for external Claude ${shortId}`)
+  return managed
+}
+
+/**
  * Sync zone labels with managed session names
  * Uses explicit links first, then falls back to index matching
+ * Labels show: "branch · projectName" (branch first since it changes most often)
  */
 function syncZoneLabels(): void {
   if (!state.scene) return
@@ -1550,19 +2107,21 @@ function syncZoneLabels(): void {
     const managed = managedSessions[i]
     if (managed.claudeSessionId) {
       const keybind = getSessionKeybind(i)
-      state.scene.updateZoneLabel(managed.claudeSessionId, managed.name, keybind)
+      const labelName = managed.projectName || managed.name
+      const branch = managed.gitStatus?.branch
+      state.scene.updateZoneLabel(managed.claudeSessionId, labelName, keybind, branch)
     }
   }
 
   // Second pass: for unlinked zones, try to match by index
   // Get zones that aren't linked to any managed session
   const linkedClaudeIds = new Set(
-    managedSessions.filter(m => m.claudeSessionId).map(m => m.claudeSessionId)
+    managedSessions.filter((m) => m.claudeSessionId).map((m) => m.claudeSessionId)
   )
   const unlinkedZones = zones.filter(([id]) => !linkedClaudeIds.has(id))
 
   // Get managed sessions that don't have a claudeSessionId link
-  const unlinkedManaged = managedSessions.filter(m => !m.claudeSessionId)
+  const unlinkedManaged = managedSessions.filter((m) => !m.claudeSessionId)
 
   // Match by index (first unlinked zone → first unlinked managed, etc.)
   for (let i = 0; i < Math.min(unlinkedZones.length, unlinkedManaged.length); i++) {
@@ -1572,7 +2131,9 @@ function syncZoneLabels(): void {
     // Update the zone label with keybind
     const managedIndex = managedSessions.indexOf(managed)
     const keybind = managedIndex >= 0 ? getSessionKeybind(managedIndex) : undefined
-    state.scene.updateZoneLabel(zoneId, managed.name, keybind)
+    const labelName = managed.projectName || managed.name
+    const branch = managed.gitStatus?.branch
+    state.scene.updateZoneLabel(zoneId, labelName, keybind, branch)
 
     // Also create the link for future use
     claudeToManagedLink.set(zoneId, managed.id)
@@ -1595,6 +2156,9 @@ function focusSession(sessionId: string): void {
   state.focusedSessionId = sessionId
   state.scene.focusZone(sessionId)
 
+  // Update plugin manager with active session
+  pluginManager.setActiveSession(sessionId)
+
   // Play focus sound
   if (state.soundEnabled) {
     soundManager.play('focus')
@@ -1602,7 +2166,7 @@ function focusSession(sessionId: string): void {
 
   // Play a random idle animation when zone becomes active (if Claude is idle)
   if (session.claude.state === 'idle' && 'playRandomIdleBehavior' in session.claude) {
-    (session.claude as { playRandomIdleBehavior: () => void }).playRandomIdleBehavior()
+    ;(session.claude as { playRandomIdleBehavior: () => void }).playRandomIdleBehavior()
   }
 
   // Update HUD
@@ -1628,7 +2192,7 @@ function updatePromptTarget(sessionId: string, color: number): void {
   if (!targetEl) return
 
   // Look up managed session to get name and index
-  const managed = state.managedSessions.find(s => s.claudeSessionId === sessionId)
+  const managed = state.managedSessions.find((s) => s.claudeSessionId === sessionId)
   const colorHex = `#${color.toString(16).padStart(6, '0')}`
 
   if (managed) {
@@ -1745,10 +2309,11 @@ function updateStats() {
 // Event Handling
 // ============================================================================
 
-function handleEvent(event: ClaudeEvent) {
+function handleEvent(event: ClaudeEvent, isHistory = false) {
   // Get or create session for this event
   // Returns null if the session isn't linked to a managed session
-  const session = getOrCreateSession(event.sessionId)
+  // Pass event.cwd so we can create implicit sessions with the correct directory
+  const session = getOrCreateSession(event.sessionId, event.cwd)
 
   state.eventHistory.push(event)
 
@@ -1759,16 +2324,24 @@ function handleEvent(event: ClaudeEvent) {
     feedManager: state.feedManager,
     timelineManager: state.timelineManager,
     soundEnabled: state.soundEnabled,
-    session: session ? {
-      id: event.sessionId,
-      color: session.color,
-      claude: session.claude,
-      subagents: session.subagents,
-      zone: session.zone,
-      stats: session.stats,
-    } : null,
+    isHistory,
+    session: session
+      ? {
+          id: event.sessionId,
+          color: session.color,
+          claude: session.claude,
+          subagents: session.subagents,
+          zone: session.zone,
+          stats: session.stats,
+        }
+      : null,
   }
   eventBus.emit(event.type as EventType, event as any, eventContext)
+
+  // Process event for smart suggestions (skip history events to avoid stale suggestions)
+  if (!isHistory) {
+    smartSuggestions.processEvent(event)
+  }
 
   // If no session (unlinked), still add to feed/timeline with default color but skip 3D updates
   const eventColor = session?.color ?? 0x888888
@@ -1811,7 +2384,7 @@ function handleEvent(event: ClaudeEvent) {
         if (toolInput.questions && toolInput.questions.length > 0) {
           // Find the managed session for this Claude session
           const managedSession = state.managedSessions.find(
-            s => s.claudeSessionId === event.sessionId
+            (s) => s.claudeSessionId === event.sessionId
           )
           showQuestionModal({
             sessionId: event.sessionId,
@@ -1871,7 +2444,10 @@ function handleEvent(event: ClaudeEvent) {
 
       // Show thinking indicator AFTER feedManager.add() to ensure correct order
       // (prompt appears first, then thinking indicator)
-      state.feedManager?.showThinking(event.sessionId, session.color)
+      // Skip during history replay - ephemeral UI that doesn't need to be restored
+      if (!isHistory) {
+        state.feedManager?.showThinking(event.sessionId, session.color)
+      }
 
       // Update UI badge (zone attention cleared by zoneHandlers)
       updateAttentionBadge()
@@ -1969,6 +2545,17 @@ function setupPromptForm() {
 
   // Setup slash command autocomplete
   setupSlashCommands(input)
+
+  // Setup smart suggestions
+  smartSuggestions.init('smart-suggestions', (prompt) => {
+    input.value = prompt
+    autoExpand()
+    input.focus()
+    // Optional: auto-submit if suggestion is a simple action
+    if (prompt.length < 20) {
+      form.requestSubmit()
+    }
+  })
 
   // Keyboard handling: Enter to send, Up/Down for history
   // Note: Skip if slash commands already handled the event
@@ -2089,7 +2676,7 @@ function setupPromptForm() {
 
       // If a managed session is selected, use the session API
       if (state.selectedManagedSession && send) {
-        const session = state.managedSessions.find(s => s.id === state.selectedManagedSession)
+        const session = state.managedSessions.find((s) => s.id === state.selectedManagedSession)
         data = await sendPromptToManagedSession(prompt)
         if (data.ok && status) {
           status.textContent = `Sent to ${session?.name || 'session'}!`
@@ -2260,8 +2847,13 @@ function setupSettingsModal(): void {
   const closeBtn = document.getElementById('settings-close')
   const volumeSlider = document.getElementById('settings-volume') as HTMLInputElement | null
   const volumeValue = document.getElementById('settings-volume-value')
-  const spatialCheckbox = document.getElementById('settings-spatial-audio') as HTMLInputElement | null
-  const streamingCheckbox = document.getElementById('settings-streaming-mode') as HTMLInputElement | null
+  const spatialCheckbox = document.getElementById(
+    'settings-spatial-audio'
+  ) as HTMLInputElement | null
+  const streamingCheckbox = document.getElementById(
+    'settings-streaming-mode'
+  ) as HTMLInputElement | null
+  const characterSelect = document.getElementById('settings-character') as HTMLSelectElement | null
   const gridSizeSlider = document.getElementById('settings-grid-size') as HTMLInputElement | null
   const gridSizeValue = document.getElementById('settings-grid-size-value')
   const refreshBtn = document.getElementById('settings-refresh-sessions')
@@ -2287,6 +2879,9 @@ function setupSettingsModal(): void {
   // Port input
   const portInput = document.getElementById('settings-port') as HTMLInputElement | null
   const portStatus = document.getElementById('settings-port-status')
+
+  // CLI command input
+  const cliCommandInput = document.getElementById('settings-cli-command') as HTMLInputElement | null
 
   // Load saved volume from localStorage
   const savedVolume = localStorage.getItem('vibecraft-volume')
@@ -2321,6 +2916,126 @@ function setupSettingsModal(): void {
     if (streamingCheckbox) streamingCheckbox.checked = enabled
     applyStreamingMode(enabled)
   }
+
+  // Load saved character setting from localStorage
+  const savedCharacter = localStorage.getItem('vibecraft-character')
+  if (savedCharacter !== null) {
+    if (characterSelect) characterSelect.value = savedCharacter
+  }
+
+  // ============================================
+  // Sound Preferences Setup
+  // ============================================
+  const soundPrefsToggle = document.getElementById('sound-prefs-toggle')
+  const soundPrefsContainer = document.getElementById('sound-prefs-container')
+
+  // Load saved muted sounds from localStorage
+  const savedMutedSounds = localStorage.getItem('vibecraft-muted-sounds')
+  if (savedMutedSounds !== null) {
+    try {
+      const mutedSounds = JSON.parse(savedMutedSounds) as SoundName[]
+      soundManager.setMutedSounds(mutedSounds)
+    } catch {
+      // Invalid JSON, ignore
+    }
+  }
+
+  // Populate sound preferences UI
+  if (soundPrefsContainer) {
+    // Helper to update category checkbox state based on individual sounds
+    const updateCategoryCheckbox = (categoryCheckbox: HTMLInputElement, sounds: SoundName[]) => {
+      const mutedCount = sounds.filter((s) => soundManager.isSoundMuted(s)).length
+      if (mutedCount === 0) {
+        categoryCheckbox.checked = true
+        categoryCheckbox.indeterminate = false
+      } else if (mutedCount === sounds.length) {
+        categoryCheckbox.checked = false
+        categoryCheckbox.indeterminate = false
+      } else {
+        categoryCheckbox.checked = false
+        categoryCheckbox.indeterminate = true
+      }
+    }
+
+    // Helper to save muted sounds to localStorage
+    const saveMutedSounds = () => {
+      const mutedSounds = soundManager.getMutedSounds()
+      localStorage.setItem('vibecraft-muted-sounds', JSON.stringify(mutedSounds))
+    }
+
+    for (const [categoryKey, category] of Object.entries(SOUND_CATEGORIES)) {
+      const categoryDiv = document.createElement('div')
+      categoryDiv.className = 'sound-prefs-category'
+
+      // Category header with toggle-all checkbox
+      const header = document.createElement('div')
+      header.className = 'sound-prefs-category-header'
+
+      const categoryCheckbox = document.createElement('input')
+      categoryCheckbox.type = 'checkbox'
+      categoryCheckbox.id = `sound-category-${categoryKey}`
+      updateCategoryCheckbox(categoryCheckbox, category.sounds)
+
+      const categoryLabel = document.createElement('label')
+      categoryLabel.className = 'sound-prefs-category-label'
+      categoryLabel.htmlFor = `sound-category-${categoryKey}`
+      categoryLabel.textContent = category.label
+
+      header.appendChild(categoryCheckbox)
+      header.appendChild(categoryLabel)
+      categoryDiv.appendChild(header)
+
+      // Category checkbox toggles all sounds in category
+      categoryCheckbox.addEventListener('change', () => {
+        const shouldMute = !categoryCheckbox.checked
+        for (const soundName of category.sounds) {
+          soundManager.setSoundMuted(soundName, shouldMute)
+          const soundCheckbox = document.getElementById(
+            `sound-pref-${soundName}`
+          ) as HTMLInputElement | null
+          if (soundCheckbox) soundCheckbox.checked = !shouldMute
+        }
+        categoryCheckbox.indeterminate = false
+        saveMutedSounds()
+      })
+
+      const grid = document.createElement('div')
+      grid.className = 'sound-prefs-grid'
+
+      for (const soundName of category.sounds) {
+        const item = document.createElement('div')
+        item.className = 'sound-pref-item'
+
+        const checkbox = document.createElement('input')
+        checkbox.type = 'checkbox'
+        checkbox.id = `sound-pref-${soundName}`
+        checkbox.checked = !soundManager.isSoundMuted(soundName)
+
+        checkbox.addEventListener('change', () => {
+          soundManager.setSoundMuted(soundName, !checkbox.checked)
+          updateCategoryCheckbox(categoryCheckbox, category.sounds)
+          saveMutedSounds()
+        })
+
+        const label = document.createElement('label')
+        label.htmlFor = `sound-pref-${soundName}`
+        label.textContent = SOUND_LABELS[soundName] || soundName
+
+        item.appendChild(checkbox)
+        item.appendChild(label)
+        grid.appendChild(item)
+      }
+
+      categoryDiv.appendChild(grid)
+      soundPrefsContainer.appendChild(categoryDiv)
+    }
+  }
+
+  // Toggle sound preferences visibility
+  soundPrefsToggle?.addEventListener('click', () => {
+    const isExpanded = soundPrefsToggle.classList.toggle('expanded')
+    soundPrefsContainer?.classList.toggle('visible', isExpanded)
+  })
 
   // Apply streaming mode (hide/show username)
   function applyStreamingMode(enabled: boolean) {
@@ -2357,6 +3072,40 @@ function setupSettingsModal(): void {
     if (streamingCheckbox) {
       streamingCheckbox.checked = localStorage.getItem('vibecraft-streaming-mode') === 'true'
     }
+    // Sync character select
+    if (characterSelect) {
+      characterSelect.value = localStorage.getItem('vibecraft-character') || 'robot'
+    }
+    // Sync sound preferences checkboxes (individual and category)
+    for (const [categoryKey, category] of Object.entries(SOUND_CATEGORIES)) {
+      let mutedCount = 0
+      for (const soundName of category.sounds) {
+        const checkbox = document.getElementById(
+          `sound-pref-${soundName}`
+        ) as HTMLInputElement | null
+        if (checkbox) {
+          const isMuted = soundManager.isSoundMuted(soundName)
+          checkbox.checked = !isMuted
+          if (isMuted) mutedCount++
+        }
+      }
+      // Update category checkbox
+      const categoryCheckbox = document.getElementById(
+        `sound-category-${categoryKey}`
+      ) as HTMLInputElement | null
+      if (categoryCheckbox) {
+        if (mutedCount === 0) {
+          categoryCheckbox.checked = true
+          categoryCheckbox.indeterminate = false
+        } else if (mutedCount === category.sounds.length) {
+          categoryCheckbox.checked = false
+          categoryCheckbox.indeterminate = false
+        } else {
+          categoryCheckbox.checked = false
+          categoryCheckbox.indeterminate = true
+        }
+      }
+    }
     // Sync port input
     if (portInput) portInput.value = String(AGENT_PORT)
     // Update port status
@@ -2364,6 +3113,19 @@ function setupSettingsModal(): void {
       const connected = state.client?.isConnected ?? false
       portStatus.textContent = connected ? '● Connected' : '○ Disconnected'
       portStatus.className = `port-status ${connected ? 'connected' : 'disconnected'}`
+    }
+    // Fetch current CLI command from server
+    if (cliCommandInput) {
+      fetch(`${API_URL}/config`)
+        .then((res) => res.json())
+        .then((data) => {
+          if (data.ok && data.cliCommand) {
+            cliCommandInput.value = data.cliCommand
+          }
+        })
+        .catch(() => {
+          // Keep default value on error
+        })
     }
     modal.classList.add('visible')
   })
@@ -2413,6 +3175,44 @@ function setupSettingsModal(): void {
     applyStreamingMode(enabled)
   })
 
+  // Character select - instantly swap all characters
+  characterSelect?.addEventListener('change', () => {
+    localStorage.setItem('vibecraft-character', characterSelect.value)
+
+    // Swap all existing characters to the new type
+    if (state.scene) {
+      for (const [sessionId, session] of state.sessions) {
+        // Save current character state
+        const oldCharacter = session.claude
+        const position = oldCharacter.mesh.position.clone()
+        const rotation = oldCharacter.mesh.rotation.clone()
+        const currentState = oldCharacter.state
+        const currentStation = oldCharacter.currentStation
+
+        // Dispose old character
+        oldCharacter.dispose()
+
+        // Create new character of selected type
+        const newCharacter = createCharacter(state.scene, {
+          color: session.color,
+          startStation: currentStation,
+        })
+
+        // Restore position and rotation
+        newCharacter.mesh.position.copy(position)
+        newCharacter.mesh.rotation.copy(rotation)
+
+        // Restore state
+        if (currentState !== 'idle') {
+          newCharacter.setState(currentState)
+        }
+
+        // Update session reference
+        session.claude = newCharacter
+      }
+    }
+  })
+
   // Port change - save to localStorage and prompt refresh
   portInput?.addEventListener('change', () => {
     const newPort = parseInt(portInput.value, 10)
@@ -2424,10 +3224,48 @@ function setupSettingsModal(): void {
     }
   })
 
+  // CLI command - save to server
+  const saveCliCommand = () => {
+    const newCommand = cliCommandInput?.value.trim()
+    if (newCommand) {
+      fetch(`${API_URL}/config`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cliCommand: newCommand }),
+      })
+        .then((res) => res.json())
+        .then((data) => {
+          if (data.ok) {
+            toast.success(`CLI command set to "${data.cliCommand}"`, { duration: 2000 })
+          }
+        })
+        .catch((err) => {
+          console.error('Failed to update CLI command:', err)
+          toast.error('Failed to save CLI command', { duration: 3000 })
+        })
+    }
+  }
+
+  cliCommandInput?.addEventListener('change', saveCliCommand)
+  cliCommandInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      saveCliCommand()
+      cliCommandInput.blur()
+    }
+  })
+
   // Refresh sessions button
   refreshBtn?.addEventListener('click', async () => {
     await sessionAPI.refreshSessions()
     closeModal()
+  })
+
+  // Replay history button
+  const replayBtn = document.getElementById('settings-replay-history')
+  replayBtn?.addEventListener('click', async () => {
+    closeModal()
+    await enterReplayMode()
   })
 
   // Escape to close
@@ -2457,8 +3295,8 @@ function setupAboutModal(): void {
     const versionEl = document.getElementById('about-version')
     if (versionEl) {
       fetch('/health')
-        .then(res => res.json())
-        .then(health => {
+        .then((res) => res.json())
+        .then((health) => {
           versionEl.textContent = `v${health.version || 'unknown'}`
         })
         .catch(() => {
@@ -2623,8 +3461,74 @@ function init() {
   state.feedManager = new FeedManager()
   state.feedManager.setupScrollButton()
 
+  // Initialize replay controls
+  state.replayControls = setupReplayControls({
+    onExit: exitReplayMode,
+  })
+
+  // Subscribe to replay events - process events during replay playback
+  replayController.onEvent((event) => {
+    // Process event through the normal handler during replay
+    handleEvent(event)
+  })
+
+  // Update timeline highlighting when replay state changes
+  // (ReplayControls updates itself automatically via internal subscription)
+  replayController.onStateChange((replayState) => {
+    if (state.timelineManager) {
+      if (replayState.mode !== 'live') {
+        state.timelineManager.highlightIcon(replayState.currentIndex)
+      } else {
+        state.timelineManager.clearHighlight()
+      }
+    }
+  })
+
   // Register EventBus handlers (decoupled event handling)
   registerAllHandlers()
+
+  // Initialize plugin system
+  const pluginContainer = document.getElementById('plugin-container')
+  if (pluginContainer) {
+    initializePlugins(pluginContainer)
+
+    // Listen for plugin events
+    pluginManager.getContext().on('model:change', ({ model }) => {
+      console.log('Plugin: Model changed to', model)
+      // Store selected model for new sessions
+      localStorage.setItem('vibecraft:default-model', model)
+    })
+
+    pluginManager.getContext().on('thinking:toggle', ({ enabled }) => {
+      console.log('Plugin: Thinking mode', enabled ? 'enabled' : 'disabled')
+      // Store thinking preference for new sessions
+      localStorage.setItem('vibecraft:thinking-enabled', String(enabled))
+    })
+
+    pluginManager.getContext().on('mcp:select', ({ server }) => {
+      console.log('Plugin: MCP server selected', server)
+      // Could filter activity feed by MCP server here
+    })
+  }
+
+  // Configure commit celebration handlers (confetti + achievement toast)
+  configureCommitHandlers({
+    scene: state.scene.scene,
+    getZonePosition: (sessionId: string) => {
+      const zone = state.scene?.zones.get(sessionId)
+      if (!zone) return null
+      return new THREE.Vector3(zone.position.x, zone.elevation || 0, zone.position.z)
+    },
+    getProjectName: (sessionId: string) => {
+      const managed = state.managedSessions.find((m) => m.claudeSessionId === sessionId)
+      return managed?.projectName
+    },
+  })
+
+  // Hook confetti updates into render loop
+  state.scene.onRender((delta) => {
+    updateConfetti(delta)
+  })
 
   // Connect to event server
   state.client = new EventClient({
@@ -2652,7 +3556,7 @@ function init() {
         console.log('Connection timeout - showing overlay')
         showNotConnectedOverlay()
       }
-    }, 3000)  // 3 seconds to connect before showing overlay
+    }, 3000) // 3 seconds to connect before showing overlay
   }
 
   state.client.onEvent(handleEvent)
@@ -2667,8 +3571,9 @@ function init() {
       }
     }
     // Second pass: process all events (sessions created dynamically)
+    // Mark as history so ephemeral UI (notifications) is skipped
     for (const event of events) {
-      handleEvent(event)
+      handleEvent(event, true)
     }
   })
 
@@ -2685,6 +3590,47 @@ function init() {
       tokenCounter.textContent = `⚡ ${formatTokens(data.cumulative)}`
       tokenCounter.title = `${data.cumulative.toLocaleString()} tokens used`
     }
+
+    // Update managed session tokens if sessionId is provided
+    // Uses targeted DOM update instead of full re-render for performance
+    if (data.sessionId) {
+      const session = state.managedSessions.find((s) => s.id === data.sessionId)
+      if (session) {
+        session.tokens = { current: data.current, cumulative: data.cumulative }
+
+        // Targeted DOM update: only update the token element for this session
+        const sessionEl = document.querySelector(
+          `.session-item[data-session-id="${data.sessionId}"]`
+        ) as HTMLElement | null
+        if (sessionEl) {
+          let tokensEl = sessionEl.querySelector('.session-tokens')
+          if (!tokensEl) {
+            // Create token element if it doesn't exist
+            tokensEl = document.createElement('div')
+            tokensEl.className = 'session-tokens'
+            const infoEl = sessionEl.querySelector('.session-info')
+            const promptEl = sessionEl.querySelector('.session-prompt')
+            if (promptEl) {
+              infoEl?.insertBefore(tokensEl, promptEl)
+            } else {
+              infoEl?.appendChild(tokensEl)
+            }
+          }
+          tokensEl.textContent = `⚡ ${formatTokens(data.current)}`
+
+          // Update tooltip with new token info
+          const tooltipParts = sessionEl.title.split('\n')
+          const tokenLineIdx = tooltipParts.findIndex((l: string) => l.startsWith('Tokens:'))
+          const tokenLine = `Tokens: ${data.current.toLocaleString()} current, ${data.cumulative.toLocaleString()} total`
+          if (tokenLineIdx >= 0) {
+            tooltipParts[tokenLineIdx] = tokenLine
+          } else {
+            tooltipParts.push(tokenLine)
+          }
+          sessionEl.title = tooltipParts.join('\n')
+        }
+      }
+    }
   })
 
   // Handle managed sessions updates
@@ -2693,7 +3639,7 @@ function init() {
     // Server is the source of truth for session linking
     claudeToManagedLink.clear()
     for (const session of sessions) {
-      if (session.claudeSessionId) {
+      if (session.sessionType === 'claude' && session.claudeSessionId) {
         claudeToManagedLink.set(session.claudeSessionId, session.id)
 
         // Proactively create zone if it doesn't exist yet
@@ -2704,19 +3650,26 @@ function init() {
           if (session.zonePosition) {
             const cartesian = state.scene.hexGrid.axialToCartesian(session.zonePosition)
             hintPosition = { x: cartesian.x, z: cartesian.z }
-            console.log(`Restoring zone for "${session.name}" at saved position`, session.zonePosition)
+            console.log(
+              `Restoring zone for "${session.name}" at saved position`,
+              session.zonePosition
+            )
           } else {
             console.log(`Creating zone for session "${session.name}" (no recent events in history)`)
           }
           const zone = state.scene.createZone(session.claudeSessionId, { hintPosition })
+
+          // Track zone creation time for grace period protection
+          zoneCreationTimes.set(session.claudeSessionId, Date.now())
 
           // Play zone creation sound
           if (state.soundEnabled) {
             soundManager.play('zone_create', { zoneId: session.claudeSessionId })
           }
 
-          // Create Claude entity for this zone
-          const claude = new Claude(state.scene, {
+          // Create character entity for this zone
+          // Note: This block is inside sessionType === 'claude', so character uses zone color
+          const claude = createCharacter(state.scene, {
             color: zone.color,
             startStation: 'center',
           })
@@ -2740,35 +3693,151 @@ function init() {
           }
           state.sessions.set(session.claudeSessionId, sessionState)
 
-          // Update zone label with session name
+          // Update zone label with session name, project, and branch
           const keybindIndex = sessions.indexOf(session)
           const keybind = keybindIndex >= 0 ? getSessionKeybind(keybindIndex) : undefined
-          state.scene.updateZoneLabel(session.claudeSessionId, session.name, keybind)
+          const labelName = session.projectName || session.name
+          const branch = session.gitStatus?.branch
+          state.scene.updateZoneLabel(session.claudeSessionId, labelName, keybind, branch)
         }
 
         // Update zone floor status based on session status
         if (state.scene) {
           // Map managed session status to zone status
-          const zoneStatus = session.status === 'working' ? 'working'
-            : session.status === 'waiting' ? 'waiting'
-            : session.status === 'offline' ? 'offline'
-            : 'idle'
+          const zoneStatus =
+            session.status === 'working'
+              ? 'working'
+              : session.status === 'waiting'
+                ? 'waiting'
+                : session.status === 'offline'
+                  ? 'offline'
+                  : 'idle'
           state.scene.setZoneStatus(session.claudeSessionId, zoneStatus)
+        }
+      } else if (session.sessionType === 'opencode') {
+        // Handle OpenCode sessions
+        const zoneId = session.id
+
+        if (state.scene && !state.scene.zones.has(zoneId)) {
+          // Use saved position if available
+          let hintPosition: { x: number; z: number } | undefined
+          if (session.zonePosition) {
+            const cartesian = state.scene.hexGrid.axialToCartesian(session.zonePosition)
+            hintPosition = { x: cartesian.x, z: cartesian.z }
+            console.log(
+              `Restoring zone for OpenCode session "${session.name}" at saved position`,
+              session.zonePosition
+            )
+          } else {
+            console.log(`Creating zone for OpenCode session "${session.name}"`)
+          }
+          const zone = state.scene.createZone(zoneId, { hintPosition })
+
+          // Track zone creation time for grace period protection
+          zoneCreationTimes.set(zoneId, Date.now())
+
+          // Play zone creation sound
+          if (state.soundEnabled) {
+            soundManager.play('zone_create', { zoneId })
+          }
+
+          // Create OpenCode entity for this zone using ClaudeMon with OpenCode colors
+          const opencode = new Claude(state.scene, {
+            color: 0x6366f1, // OpenCode indigo
+            statusColor: 0x8b5cf6, // Purple accent
+            startStation: 'center',
+          })
+          const centerStation = zone.stations.get('center')
+          if (centerStation) {
+            opencode.mesh.position.copy(centerStation.position)
+          }
+
+          const subagents = new SubagentManager(state.scene)
+
+          const sessionState: SessionState = {
+            claude: opencode,
+            subagents,
+            zone,
+            color: zone.color,
+            stats: {
+              toolsUsed: 0,
+              filesTouched: new Set(),
+              activeSubagents: 0,
+            },
+          }
+          state.sessions.set(zoneId, sessionState)
+
+          // Update zone label with session name
+          const keybindIndex = sessions.indexOf(session)
+          const keybind = keybindIndex >= 0 ? getSessionKeybind(keybindIndex) : undefined
+          state.scene.updateZoneLabel(zoneId, session.name, keybind)
+        }
+
+        // Update zone floor status based on session status
+        if (state.scene) {
+          const zoneStatus =
+            session.status === 'working'
+              ? 'working'
+              : session.status === 'waiting'
+                ? 'waiting'
+                : session.status === 'offline'
+                  ? 'offline'
+                  : 'idle'
+          state.scene.setZoneStatus(zoneId, zoneStatus)
         }
       }
     }
 
     // Clean up orphaned zones (zones not linked to any managed session)
+    // Uses a multi-stage approach to prevent zones from disappearing prematurely:
+    // 1. Recently created zones (< 10s) are never deleted
+    // 2. Zones must be orphaned for 2+ minutes before deletion
+    // 3. If a zone becomes linked again, its orphan timer resets
     if (state.scene) {
-      const activeClaudeIds = new Set(
-        sessions.map(s => s.claudeSessionId).filter(Boolean)
+      const activeZoneIds = new Set(
+        sessions.map((s) => (s.sessionType === 'claude' ? s.claudeSessionId : s.id)).filter(Boolean)
       )
       const zonesToDelete: string[] = []
+      const now = Date.now()
+
       for (const [zoneId] of state.scene.zones) {
-        if (!activeClaudeIds.has(zoneId)) {
-          zonesToDelete.push(zoneId)
+        if (activeZoneIds.has(zoneId)) {
+          // Zone is active - clear any orphan tracking
+          if (zoneOrphanedTimes.has(zoneId)) {
+            console.log(`Zone ${zoneId.slice(0, 8)} is no longer orphaned`)
+            zoneOrphanedTimes.delete(zoneId)
+          }
+          continue
         }
+
+        // Zone is not in active list - check if it should be deleted
+
+        // Check 1: Don't delete recently created zones
+        const createdAt = zoneCreationTimes.get(zoneId)
+        if (createdAt && now - createdAt < ZONE_GRACE_PERIOD_MS) {
+          continue
+        }
+
+        // Check 2: Track when zone first became orphaned
+        if (!zoneOrphanedTimes.has(zoneId)) {
+          zoneOrphanedTimes.set(zoneId, now)
+          console.log(
+            `Zone ${zoneId.slice(0, 8)} became orphaned - will delete in ${ORPHAN_TIMEOUT_MS / 1000}s if still orphaned`
+          )
+          continue
+        }
+
+        // Check 3: Only delete if orphaned for long enough
+        const orphanedAt = zoneOrphanedTimes.get(zoneId)!
+        if (now - orphanedAt < ORPHAN_TIMEOUT_MS) {
+          // Not orphaned long enough yet
+          continue
+        }
+
+        // Zone has been orphaned for 2+ minutes - safe to delete
+        zonesToDelete.push(zoneId)
       }
+
       for (const zoneId of zonesToDelete) {
         // Clean up session state (Claude entity, subagents)
         const sessionState = state.sessions.get(zoneId)
@@ -2784,7 +3853,13 @@ function init() {
         // Delete the 3D zone
         state.scene.deleteZone(zoneId)
 
-        console.log(`Cleaned up orphaned zone: ${zoneId.slice(0, 8)}`)
+        // Clean up tracking
+        zoneCreationTimes.delete(zoneId)
+        zoneOrphanedTimes.delete(zoneId)
+
+        console.log(
+          `Cleaned up orphaned zone: ${zoneId.slice(0, 8)} (orphaned for ${ORPHAN_TIMEOUT_MS / 1000}s)`
+        )
       }
     }
 
@@ -2794,11 +3869,12 @@ function init() {
 
       // Auto-focus first newly idle session if user hasn't overridden camera
       if (newlyIdle.length > 0 && !state.userChangedCamera) {
-        const workingSessions = sessions.filter(s => s.status === 'working')
+        const workingSessions = sessions.filter((s) => s.status === 'working')
         if (workingSessions.length === 0) {
           const session = newlyIdle[0]
-          if (session.claudeSessionId && state.scene) {
-            state.scene.focusZone(session.claudeSessionId)
+          const zoneId = session.sessionType === 'claude' ? session.claudeSessionId : session.id
+          if (zoneId && state.scene) {
+            state.scene.focusZone(zoneId)
             selectManagedSession(session.id)
           }
         }
@@ -2824,7 +3900,7 @@ function init() {
     if (!state.selectedManagedSession && sessions.length > 0) {
       // Try to restore from localStorage
       const savedSessionId = localStorage.getItem('vibecraft-selected-session')
-      const savedSession = savedSessionId ? sessions.find(s => s.id === savedSessionId) : null
+      const savedSession = savedSessionId ? sessions.find((s) => s.id === savedSessionId) : null
 
       if (savedSession) {
         selectManagedSession(savedSession.id)
@@ -2835,7 +3911,12 @@ function init() {
     }
 
     // Auto-overview once when first reaching 2+ sessions (but respect user's manual changes)
-    if (sessions.length >= 2 && state.scene && !state.hasAutoOverviewed && !state.userChangedCamera) {
+    if (
+      sessions.length >= 2 &&
+      state.scene &&
+      !state.hasAutoOverviewed &&
+      !state.userChangedCamera
+    ) {
       state.hasAutoOverviewed = true
       state.scene.setOverviewMode()
     }
@@ -2883,14 +3964,33 @@ function init() {
     getFocusedSessionId: () => state.focusedSessionId,
     getSelectedManagedSession: () =>
       state.selectedManagedSession
-        ? state.managedSessions.find(s => s.id === state.selectedManagedSession) ?? null
+        ? (state.managedSessions.find((s) => s.id === state.selectedManagedSession) ?? null)
         : null,
     onSelectManagedSession: selectManagedSession,
     onFocusSession: focusSession,
     onGoToNextAttention: goToNextAttention,
     onUpdateAttentionBadge: updateAttentionBadge,
-    onSetUserChangedCamera: (value) => { state.userChangedCamera = value },
+    onSetUserChangedCamera: (value) => {
+      state.userChangedCamera = value
+    },
     onInterruptSession: interruptSession,
+  })
+
+  // Shift+R to toggle replay mode
+  document.addEventListener('keydown', async (e) => {
+    if (e.shiftKey && (e.key === 'r' || e.key === 'R')) {
+      const inInput =
+        e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement
+      if (inInput) return
+
+      e.preventDefault()
+      const currentMode = replayController.getState().mode
+      if (currentMode === 'live') {
+        await enterReplayMode()
+      } else {
+        exitReplayMode()
+      }
+    }
   })
 
   // Setup click-to-prompt and context menu

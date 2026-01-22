@@ -9,6 +9,9 @@
  * 5. Proxies voice input to Deepgram for transcription
  */
 
+// Load environment variables from .env file
+import 'dotenv/config'
+
 import { createServer, IncomingMessage, ServerResponse } from 'http'
 import { WebSocketServer, WebSocket, RawData } from 'ws'
 import { watch } from 'chokidar'
@@ -27,6 +30,7 @@ import type {
   PostToolUseEvent,
   ManagedSession,
   CreateSessionRequest,
+  CreateImplicitSessionRequest,
   UpdateSessionRequest,
   SessionPromptRequest,
   GitStatus,
@@ -37,7 +41,24 @@ import type {
 import { DEFAULTS } from '../shared/defaults.js'
 import { GitStatusManager } from './GitStatusManager.js'
 import { ProjectsManager } from './ProjectsManager.js'
+import { detectProjectName } from './projectDetector.js'
+import { opencodeManager, OpenCodeServer } from './OpenCodeProcessManager.js'
 import { fileURLToPath } from 'url'
+import { OpencodeClient } from '@opencode-ai/sdk'
+import { sendPromptToOpenCodeSession, createOpenCodeSession, deleteOpenCodeSession, restartOpenCodeSession, checkOpenCodeHealth } from './opencode/index.js'
+import { registerOpenCodeRoutes } from './opencode/routes.js'
+
+// ============================================================================
+// OpenCode Integration State
+// ============================================================================
+
+const opencodeSessions = new Map<string, {
+  serverId: string
+  eventSource?: EventSource
+  abortController?: AbortController
+  client?: OpencodeClient
+  opencodeSessionId: string
+}>()
 
 // ============================================================================
 // Version (read from package.json)
@@ -86,7 +107,10 @@ const MAX_EVENTS = parseInt(process.env.VIBECRAFT_MAX_EVENTS ?? String(DEFAULTS.
 const DEBUG = process.env.VIBECRAFT_DEBUG === 'true'
 const TMUX_SESSION = process.env.VIBECRAFT_TMUX_SESSION ?? DEFAULTS.TMUX_SESSION
 const SESSIONS_FILE = resolve(expandHome(process.env.VIBECRAFT_SESSIONS_FILE ?? DEFAULTS.SESSIONS_FILE))
+const CONFIG_FILE = resolve(expandHome(process.env.VIBECRAFT_CONFIG_FILE ?? '~/.vibecraft/data/config.json'))
+let claudeCommand = process.env.VIBECRAFT_CLAUDE_COMMAND ?? DEFAULTS.CLAUDE_COMMAND
 const TILES_FILE = resolve(expandHome(process.env.VIBECRAFT_TILES_FILE ?? '~/.vibecraft/data/tiles.json'))
+const WORKTREES_DIR = resolve(expandHome('~/.vibecraft/worktrees'))
 
 /** Time before a "working" session auto-transitions to idle (failsafe for missed events) */
 const WORKING_TIMEOUT_MS = 120_000 // 2 minutes
@@ -174,12 +198,24 @@ function validateDirectoryPath(inputPath: string): string {
 /**
  * Validate a tmux session name.
  * tmux session names should only contain alphanumeric, underscore, hyphen.
+ * Special case: implicit sessions use "implicit-<shortId>" pattern.
  */
 function validateTmuxSession(name: string): string {
+  // Allow implicit session placeholder pattern
+  if (/^implicit-[a-f0-9-]+$/.test(name)) {
+    return name
+  }
   if (!/^[a-zA-Z0-9_-]+$/.test(name)) {
     throw new Error(`Invalid tmux session name: ${name}`)
   }
   return name
+}
+
+/**
+ * Check if a session is implicit (external Claude, no tmux control)
+ */
+function isImplicitSession(session: ManagedSession): boolean {
+  return session.implicit === true
 }
 
 /**
@@ -192,6 +228,114 @@ function execFileAsync(cmd: string, args: string[]): Promise<void> {
       else resolve()
     })
   })
+}
+
+/**
+ * Promisified exec helper that returns stdout
+ */
+function execAsync(cmd: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    exec(cmd, EXEC_OPTIONS, (error, stdout) => {
+      if (error) reject(error)
+      else resolve(stdout.toString().trim())
+    })
+  })
+}
+
+/**
+ * Check if a directory is a git repository
+ */
+async function isGitRepo(dir: string): Promise<boolean> {
+  try {
+    await execAsync(`git -C "${dir}" rev-parse --git-dir`)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Create a git worktree for isolated session work
+ * @param originalRepo - Path to the original git repository
+ * @param sessionId - Session ID (used for worktree directory and branch name)
+ * @param sessionName - Human-readable session name (used in branch name)
+ * @returns Worktree info or null if creation fails
+ */
+async function createWorktree(
+  originalRepo: string,
+  sessionId: string,
+  sessionName: string
+): Promise<{ path: string; branch: string; originalRepo: string } | null> {
+  try {
+    // Ensure worktrees directory exists
+    if (!existsSync(WORKTREES_DIR)) {
+      mkdirSync(WORKTREES_DIR, { recursive: true })
+    }
+
+    // Create safe branch name from session name (lowercase, replace spaces with hyphens)
+    const safeName = sessionName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+    const shortId = sessionId.slice(0, 8)
+    const branchName = `vibecraft/${safeName}-${shortId}`
+    const worktreePath = join(WORKTREES_DIR, sessionId)
+
+    // Check if worktree path already exists
+    if (existsSync(worktreePath)) {
+      log(`Worktree path already exists: ${worktreePath}`)
+      return null
+    }
+
+    // Create the worktree with a new branch
+    // -b creates a new branch, -d allows creating from detached HEAD
+    await execAsync(`git -C "${originalRepo}" worktree add -b "${branchName}" "${worktreePath}"`)
+
+    log(`Created worktree: ${worktreePath} on branch ${branchName}`)
+    return {
+      path: worktreePath,
+      branch: branchName,
+      originalRepo,
+    }
+  } catch (error) {
+    log(`Failed to create worktree: ${error instanceof Error ? error.message : String(error)}`)
+    return null
+  }
+}
+
+/**
+ * Remove a git worktree
+ * @param worktreePath - Path to the worktree directory
+ * @param originalRepo - Path to the original repository (for git worktree remove)
+ * @param branchName - Branch name to delete after removing worktree
+ */
+async function removeWorktree(
+  worktreePath: string,
+  originalRepo: string,
+  branchName: string
+): Promise<void> {
+  try {
+    // Remove the worktree
+    await execAsync(`git -C "${originalRepo}" worktree remove "${worktreePath}" --force`)
+    log(`Removed worktree: ${worktreePath}`)
+
+    // Delete the branch (optional, user might want to keep it)
+    try {
+      await execAsync(`git -C "${originalRepo}" branch -D "${branchName}"`)
+      log(`Deleted branch: ${branchName}`)
+    } catch {
+      // Branch deletion is optional - might fail if it has unmerged changes
+      log(`Could not delete branch ${branchName} (may have unmerged changes)`)
+    }
+  } catch (error) {
+    log(`Failed to remove worktree: ${error instanceof Error ? error.message : String(error)}`)
+    // Try to clean up the directory manually if git worktree remove fails
+    try {
+      if (existsSync(worktreePath)) {
+        await execAsync(`rm -rf "${worktreePath}"`)
+        log(`Manually cleaned up worktree directory: ${worktreePath}`)
+      }
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
 }
 
 /**
@@ -327,6 +471,9 @@ function loadDeepgramKey(): string | null {
 /** Map Claude Code session IDs to our managed session IDs */
 const claudeToManagedMap = new Map<string, string>()
 
+/** Reverse lookup: tmux session name -> managed session ID (avoids linear search in pollTokens) */
+const tmuxToManagedMap = new Map<string, string>()
+
 /** Counter for generating session names */
 let sessionCounter = 0
 
@@ -423,11 +570,15 @@ function pollTokens(tmuxSession: string): void {
 
       debug(`Tokens updated: ${tokens} (cumulative: ${session.cumulative})`)
 
+      // Find managed session ID for this tmux session (O(1) lookup via reverse map)
+      const managedSessionId = tmuxToManagedMap.get(tmuxSession)
+
       // Broadcast token update
       broadcast({
         type: 'tokens',
         payload: {
           session: tmuxSession,
+          sessionId: managedSessionId,
           current: tokens,
           cumulative: session.cumulative,
         },
@@ -448,7 +599,10 @@ function startTokenPolling(): void {
   // Poll every 2 seconds - poll all managed sessions
   setInterval(() => {
     for (const session of managedSessions.values()) {
-      if (session.status !== 'offline') {
+      // Skip implicit sessions and OpenCode sessions - they don't have tmux to poll
+      if (isImplicitSession(session)) continue
+      if (session.sessionType === 'opencode') continue
+      if (session.status !== 'offline' && session.tmuxSession) {
         pollTokens(session.tmuxSession)
       }
     }
@@ -693,7 +847,10 @@ function startPermissionPolling(): void {
   // Poll every 1 second (more frequent than tokens since permissions are time-sensitive)
   setInterval(() => {
     for (const session of managedSessions.values()) {
-      if (session.status !== 'offline') {
+      // Skip implicit sessions and OpenCode sessions - they don't have tmux to poll
+      if (isImplicitSession(session)) continue
+      if (session.sessionType === 'opencode') continue
+      if (session.status !== 'offline' && session.tmuxSession) {
         pollPermissions(session.id, session.tmuxSession)
       }
     }
@@ -709,6 +866,16 @@ function sendPermissionResponse(sessionId: string, optionNumber: string): boolea
   const session = managedSessions.get(sessionId)
   if (!session) {
     log(`Cannot send permission response: session ${sessionId} not found`)
+    return false
+  }
+
+  if (session.sessionType === 'opencode') {
+    log(`Cannot send permission response: OpenCode sessions handle permissions differently`)
+    return false
+  }
+
+  if (!session.tmuxSession) {
+    log(`Cannot send permission response: session has no tmux session`)
     return false
   }
 
@@ -761,53 +928,95 @@ function shortId(): string {
 /**
  * Create a new managed session
  */
-function createSession(options: CreateSessionRequest = {}): Promise<ManagedSession> {
+async function createSession(options: CreateSessionRequest = {}): Promise<ManagedSession> {
+  const id = randomUUID()
+  sessionCounter++
+  const tmuxSession = `vibecraft-${shortId()}`
+
+  // Validate cwd to prevent command injection
+  let cwd: string
+  try {
+    cwd = validateDirectoryPath(options.cwd || process.cwd())
+  } catch (err) {
+    throw err
+  }
+
+  // Store original cwd for reference
+  const originalCwd = cwd
+
+  // Detect project name from cwd (for auto-naming and display)
+  let projectInfo: Awaited<ReturnType<typeof detectProjectName>> | null = null
+  try {
+    projectInfo = await detectProjectName(cwd)
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    log(`Error detecting project name for cwd "${cwd}": ${message}`)
+    // Continue with null projectInfo rather than failing session creation
+  }
+
+  // Use user-provided name, or detected project name, or fallback to counter
+  const name = options.name || projectInfo?.name || `Claude ${sessionCounter}`
+
+  // Handle worktree creation if requested
+  const flags = options.flags || {}
+  let worktreeInfo: { path: string; branch: string; originalRepo: string } | undefined
+
+  if (flags.worktree) {
+    // Check if directory is a git repo
+    const isRepo = await isGitRepo(cwd)
+    if (!isRepo) {
+      throw new Error(`Cannot create worktree: ${cwd} is not a git repository`)
+    }
+
+    // Create worktree
+    const worktree = await createWorktree(cwd, id, name)
+    if (!worktree) {
+      throw new Error(`Failed to create worktree for ${cwd}`)
+    }
+
+    // Use worktree path as the working directory
+    worktreeInfo = worktree
+    cwd = worktree.path
+    log(`Session will use worktree: ${cwd} (branch: ${worktree.branch})`)
+  }
+
+  // Build claude command with flags
+  const claudeArgs: string[] = []
+
+  // Defaults: continue=true, skipPermissions=true, chrome=false
+  if (flags.continue !== false) {
+    claudeArgs.push('-c')
+  }
+  if (flags.skipPermissions !== false) {
+    // --permission-mode=bypassPermissions skips the workspace trust dialog
+    // --dangerously-skip-permissions skips tool permission prompts
+    claudeArgs.push('--permission-mode=bypassPermissions')
+    claudeArgs.push('--dangerously-skip-permissions')
+  }
+  if (flags.chrome) {
+    claudeArgs.push('--chrome')
+  }
+
+  const claudeCmd = claudeArgs.length > 0 ? `${claudeCommand} ${claudeArgs.join(' ')}` : claudeCommand
+
+  // Spawn tmux session with claude using execFile to prevent shell injection
+  // NOTE: Must wrap in bash -c to ensure PATH is properly exported.
+  // Without this, tmux uses /bin/sh which doesn't handle PATH=... cmd syntax correctly.
   return new Promise((resolve, reject) => {
-    const id = randomUUID()
-    sessionCounter++
-    const name = options.name || `Claude ${sessionCounter}`
-    const tmuxSession = `vibecraft-${shortId()}`
-
-    // Validate cwd to prevent command injection
-    let cwd: string
-    try {
-      cwd = validateDirectoryPath(options.cwd || process.cwd())
-    } catch (err) {
-      reject(err)
-      return
-    }
-
-    // Build claude command with flags
-    const flags = options.flags || {}
-    const claudeArgs: string[] = []
-
-    // Defaults: continue=true, skipPermissions=true, chrome=false
-    if (flags.continue !== false) {
-      claudeArgs.push('-c')
-    }
-    if (flags.skipPermissions !== false) {
-      // --permission-mode=bypassPermissions skips the workspace trust dialog
-      // --dangerously-skip-permissions skips tool permission prompts
-      claudeArgs.push('--permission-mode=bypassPermissions')
-      claudeArgs.push('--dangerously-skip-permissions')
-    }
-    if (flags.chrome) {
-      claudeArgs.push('--chrome')
-    }
-
-    const claudeCmd = claudeArgs.length > 0 ? `claude ${claudeArgs.join(' ')}` : 'claude'
-
-    // Spawn tmux session with claude using execFile to prevent shell injection
-    // Arguments are passed as array, not interpolated into a shell string
     execFile('tmux', [
       'new-session',
       '-d',
       '-s', tmuxSession,
       '-c', cwd,
-      `PATH=${EXEC_PATH} ${claudeCmd}`
+      `bash -c 'export PATH="${EXEC_PATH}"; ${claudeCmd}'`
     ], EXEC_OPTIONS, (error) => {
       if (error) {
         log(`Failed to spawn session: ${error.message}`)
+        // Clean up worktree if session spawn failed
+        if (worktreeInfo) {
+          removeWorktree(worktreeInfo.path, worktreeInfo.originalRepo, worktreeInfo.branch)
+            .catch(() => {}) // Ignore cleanup errors
+        }
         reject(new Error(`Failed to spawn session: ${error.message}`))
         return
       }
@@ -815,21 +1024,26 @@ function createSession(options: CreateSessionRequest = {}): Promise<ManagedSessi
       const session: ManagedSession = {
         id,
         name,
+        sessionType: 'claude',
         tmuxSession,
         status: 'idle',
         createdAt: Date.now(),
         lastActivity: Date.now(),
         cwd,
+        worktree: worktreeInfo,
+        projectName: projectInfo?.name,
+        projectSource: projectInfo?.source,
       }
 
       managedSessions.set(id, session)
-      log(`Created session: ${name} (${id.slice(0, 8)}) -> tmux:${tmuxSession} cmd:'${claudeCmd}'`)
+      tmuxToManagedMap.set(tmuxSession, id)
+      log(`Created session: ${name} (${id.slice(0, 8)}) -> tmux:${tmuxSession} project:${projectInfo?.name ?? 'unknown'} (${projectInfo?.source ?? 'none'})${worktreeInfo ? ` [worktree: ${worktreeInfo.branch}]` : ''}`)
 
       // Track git status for this session
       if (cwd) {
         gitStatusManager.track(id, cwd)
-        // Remember this directory for future autocomplete
-        projectsManager.addProject(cwd, name)
+        // Remember the original directory for future autocomplete (not the worktree)
+        projectsManager.addProject(originalCwd, name)
       }
 
       // Broadcast and persist
@@ -839,6 +1053,59 @@ function createSession(options: CreateSessionRequest = {}): Promise<ManagedSessi
       resolve(session)
     })
   })
+}
+
+/**
+ * Create an implicit managed session for external Claude instances.
+ * These sessions have no tmux control - they just track events from external Claude.
+ */
+function createImplicitSession(options: CreateImplicitSessionRequest): ManagedSession {
+  const { claudeSessionId, cwd } = options
+
+  // Check if already exists
+  const existing = findManagedSession(claudeSessionId)
+  if (existing) {
+    log(`Implicit session already exists for Claude ${claudeSessionId.slice(0, 8)}`)
+    return existing
+  }
+
+  const id = randomUUID()
+  sessionCounter++
+
+  // Generate name from cwd or use generic "External Claude N"
+  const dirName = cwd ? cwd.split('/').pop() || cwd : null
+  const name = dirName ? `${dirName} (ext)` : `External ${sessionCounter}`
+
+  // Use placeholder tmux session name (won't be used for actual tmux operations)
+  const tmuxSession = `implicit-${claudeSessionId.slice(0, 8)}`
+
+  const session: ManagedSession = {
+    id,
+    name,
+    tmuxSession,
+    status: 'working', // External sessions are actively working when we first see them
+    claudeSessionId,
+    createdAt: Date.now(),
+    lastActivity: Date.now(),
+    cwd,
+    implicit: true, // Mark as implicit - no tmux control
+  }
+
+  managedSessions.set(id, session)
+  claudeToManagedMap.set(claudeSessionId, id)
+
+  log(`Created implicit session: ${name} (${id.slice(0, 8)}) for Claude ${claudeSessionId.slice(0, 8)}`)
+
+  // Track git status if cwd is provided
+  if (cwd) {
+    gitStatusManager.track(id, cwd)
+  }
+
+  // Broadcast and persist
+  broadcastSessions()
+  saveSessions()
+
+  return session
 }
 
 /**
@@ -881,10 +1148,55 @@ function updateSession(id: string, updates: UpdateSessionRequest): ManagedSessio
 /**
  * Delete/kill a session
  */
-function deleteSession(id: string): Promise<boolean> {
+async function deleteSession(id: string): Promise<boolean> {
+  const session = managedSessions.get(id)
+  if (!session) {
+    return false
+  }
+
   return new Promise((resolve) => {
-    const session = managedSessions.get(id)
-    if (!session) {
+    // Helper to clean up and resolve
+    const cleanup = async () => {
+      // Clean up worktree if this session used one
+      if (session.worktree) {
+        log(`Cleaning up worktree for session ${session.name}...`)
+        await removeWorktree(
+          session.worktree.path,
+          session.worktree.originalRepo,
+          session.worktree.branch
+        )
+      }
+
+      // Clean up all session maps
+      if (session.tmuxSession) {
+        tmuxToManagedMap.delete(session.tmuxSession)
+      }
+      managedSessions.delete(id)
+      gitStatusManager.untrack(id)
+      for (const [claudeId, managedId] of claudeToManagedMap) {
+        if (managedId === id) {
+          claudeToManagedMap.delete(claudeId)
+        }
+      }
+
+      log(`Deleted session: ${session.name} (${id.slice(0, 8)})${session.worktree ? ' [worktree cleaned up]' : ''}`)
+      broadcastSessions()
+      saveSessions()
+      resolve(true)
+    }
+
+    // Skip tmux kill for implicit sessions (no tmux to kill)
+    if (isImplicitSession(session)) {
+      cleanup()
+      return
+    }
+
+    if (session.sessionType === 'opencode') {
+      deleteOpenCodeSession(id, { managedSessions, opencodeSessions, opencodeManager, gitStatusManager, log, broadcastSessions, saveSessions }).then(resolve).catch(() => resolve(false))
+      return
+    }
+
+    if (!session.tmuxSession) {
       resolve(false)
       return
     }
@@ -902,20 +1214,7 @@ function deleteSession(id: string): Promise<boolean> {
       if (error) {
         log(`Warning: Failed to kill tmux session: ${error.message}`)
       }
-
-      managedSessions.delete(id)
-      gitStatusManager.untrack(id)
-      // Clean up mapping
-      for (const [claudeId, managedId] of claudeToManagedMap) {
-        if (managedId === id) {
-          claudeToManagedMap.delete(claudeId)
-        }
-      }
-
-      log(`Deleted session: ${session.name} (${id.slice(0, 8)})`)
-      broadcastSessions()
-      saveSessions()
-      resolve(true)
+      cleanup()
     })
   })
 }
@@ -927,6 +1226,20 @@ async function sendPromptToSession(id: string, prompt: string): Promise<{ ok: bo
   const session = managedSessions.get(id)
   if (!session) {
     return { ok: false, error: 'Session not found' }
+  }
+
+  // Handle OpenCode sessions
+  if (session.sessionType === 'opencode') {
+    return sendPromptToOpenCodeSession(session, prompt, { opencodeSessions, log })
+  }
+
+  // Implicit sessions don't have tmux control
+  if (isImplicitSession(session)) {
+    return { ok: false, error: 'Cannot send prompts to external sessions (no tmux control)' }
+  }
+
+  if (!session.tmuxSession) {
+    return { ok: false, error: 'Session has no tmux session' }
   }
 
   try {
@@ -945,10 +1258,17 @@ async function sendPromptToSession(id: string, prompt: string): Promise<{ ok: bo
  * Check if tmux sessions are still alive and update status
  */
 function checkSessionHealth(): void {
+  // Skip OpenCode sessions - they have their own health check
+  const claudeSessions = Array.from(managedSessions.values()).filter(s => s.sessionType !== 'opencode')
+
+  if (claudeSessions.length === 0) return
+
   exec('tmux list-sessions -F "#{session_name}"', EXEC_OPTIONS, (error, stdout) => {
     if (error) {
-      // tmux might not be running
-      for (const session of managedSessions.values()) {
+      // tmux might not be running - mark non-implicit Claude sessions as offline
+      for (const session of claudeSessions) {
+        // Skip implicit sessions - they don't have tmux, so can't be "offline" in that sense
+        if (isImplicitSession(session)) continue
         if (session.status !== 'offline') {
           session.status = 'offline'
         }
@@ -959,8 +1279,10 @@ function checkSessionHealth(): void {
     const activeSessions = new Set(stdout.trim().split('\n'))
     let changed = false
 
-    for (const session of managedSessions.values()) {
-      const isAlive = activeSessions.has(session.tmuxSession)
+    for (const session of claudeSessions) {
+      // Skip implicit sessions - they don't have tmux to check
+      if (isImplicitSession(session)) continue
+      const isAlive = session.tmuxSession && activeSessions.has(session.tmuxSession)
       const newStatus = isAlive ? (session.status === 'offline' ? 'idle' : session.status) : 'offline'
 
       if (session.status !== newStatus) {
@@ -1039,6 +1361,10 @@ function loadSessions(): void {
         session.status = 'offline'
         session.currentTool = undefined
         managedSessions.set(session.id, session)
+        // Populate reverse lookup map
+        if (session.tmuxSession) {
+          tmuxToManagedMap.set(session.tmuxSession, session.id)
+        }
         // Track git status if session has a cwd
         if (session.cwd) {
           gitStatusManager.track(session.id, session.cwd)
@@ -1061,6 +1387,42 @@ function loadSessions(): void {
     log(`Loaded ${managedSessions.size} sessions from ${SESSIONS_FILE}`)
   } catch (e) {
     console.error('Failed to load sessions:', e)
+  }
+}
+
+/**
+ * Save config to disk for persistence across restarts
+ */
+function saveConfig(): void {
+  try {
+    const data = { cliCommand: claudeCommand }
+    writeFileSync(CONFIG_FILE, JSON.stringify(data, null, 2))
+    debug(`Saved config to ${CONFIG_FILE}`)
+  } catch (e) {
+    console.error('Failed to save config:', e)
+  }
+}
+
+/**
+ * Load config from disk on startup
+ */
+function loadConfig(): void {
+  if (!existsSync(CONFIG_FILE)) {
+    debug('No saved config file found')
+    return
+  }
+
+  try {
+    const content = readFileSync(CONFIG_FILE, 'utf-8')
+    const data = JSON.parse(content)
+
+    // Only apply saved config if no env var override
+    if (!process.env.VIBECRAFT_CLAUDE_COMMAND && typeof data.cliCommand === 'string') {
+      claudeCommand = data.cliCommand
+      log(`Loaded CLI command from config: ${claudeCommand}`)
+    }
+  } catch (e) {
+    console.error('Failed to load config:', e)
   }
 }
 
@@ -1494,6 +1856,22 @@ function handleHttpRequest(req: IncomingMessage, res: ServerResponse) {
     return
   }
 
+  // OpenCode routes
+  registerOpenCodeRoutes(req, res, {
+    opencodeManager,
+    managedSessions,
+    opencodeSessions,
+    createOpenCodeSession: (options) => createOpenCodeSession(options, { managedSessions, opencodeSessions, opencodeManager, gitStatusManager, projectsManager, addEvent, broadcastSessions, saveSessions, log, debug }),
+    deleteOpenCodeSession: (id) => deleteOpenCodeSession(id, { managedSessions, opencodeSessions, opencodeManager, gitStatusManager, log, broadcastSessions, saveSessions }),
+    restartOpenCodeSession: (id) => restartOpenCodeSession(id, { managedSessions, opencodeSessions, opencodeManager, log, broadcastSessions, saveSessions }),
+    debug,
+  })
+
+  // If OpenCode routes handled the request, stop here
+  if (req.url?.startsWith('/opencode') || req.url?.startsWith('/sessions/opencode')) {
+    return
+  }
+
   if (req.method === 'POST' && req.url === '/event') {
     collectRequestBody(req).then(body => {
       try {
@@ -1576,6 +1954,13 @@ function handleHttpRequest(req: IncomingMessage, res: ServerResponse) {
       avgDurations,
       tokens,
     }))
+    return
+  }
+
+  // History - return all events for replay
+  if (req.method === 'GET' && req.url === '/history') {
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify(events))
     return
   }
 
@@ -1715,6 +2100,36 @@ function handleHttpRequest(req: IncomingMessage, res: ServerResponse) {
     return
   }
 
+  // Get server config
+  if (req.method === 'GET' && req.url === '/config') {
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ ok: true, cliCommand: claudeCommand }))
+    return
+  }
+
+  // Update server config
+  if (req.method === 'PATCH' && req.url === '/config') {
+    collectRequestBody(req).then(body => {
+      try {
+        const data = body ? JSON.parse(body) : {}
+        if (typeof data.cliCommand === 'string' && data.cliCommand.trim()) {
+          claudeCommand = data.cliCommand.trim()
+          log(`CLI command updated to: ${claudeCommand}`)
+          saveConfig()
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, cliCommand: claudeCommand }))
+      } catch (e) {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, error: 'Invalid JSON' }))
+      }
+    }).catch(() => {
+      res.writeHead(413, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: false, error: 'Request body too large' }))
+    })
+    return
+  }
+
   // List all sessions
   if (req.method === 'GET' && req.url === '/sessions') {
     res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -1729,6 +2144,35 @@ function handleHttpRequest(req: IncomingMessage, res: ServerResponse) {
     // Return current sessions (health check updates async, but we give immediate response)
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({ ok: true, sessions: getSessions() }))
+    return
+  }
+
+  // Create an implicit session (external Claude, no tmux control)
+  if (req.method === 'POST' && req.url === '/sessions/implicit') {
+    collectRequestBody(req).then(body => {
+      try {
+        if (!body) {
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, error: 'Request body required' }))
+          return
+        }
+        const options = JSON.parse(body) as CreateImplicitSessionRequest
+        if (!options.claudeSessionId) {
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, error: 'claudeSessionId is required' }))
+          return
+        }
+        const session = createImplicitSession(options)
+        res.writeHead(201, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, session }))
+      } catch (e) {
+        res.writeHead(500, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, error: (e as Error).message }))
+      }
+    }).catch(() => {
+      res.writeHead(413, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: 'Request body too large' }))
+    })
     return
   }
 
@@ -1871,6 +2315,18 @@ function handleHttpRequest(req: IncomingMessage, res: ServerResponse) {
         return
       }
 
+      if (session.sessionType === 'opencode') {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, error: 'Cannot cancel OpenCode sessions via tmux' }))
+        return
+      }
+
+      if (!session.tmuxSession) {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, error: 'Session has no tmux session' }))
+        return
+      }
+
       try {
         validateTmuxSession(session.tmuxSession)
       } catch {
@@ -1932,6 +2388,20 @@ function handleHttpRequest(req: IncomingMessage, res: ServerResponse) {
         return
       }
 
+      if (session.sessionType === 'opencode') {
+        restartOpenCodeSession(sessionId, { managedSessions, opencodeSessions, opencodeManager, log, broadcastSessions, saveSessions }).then(result => {
+          res.writeHead(result.ok ? 200 : 400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify(result))
+        })
+        return
+      }
+
+      if (!session.tmuxSession) {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, error: 'Session has no tmux session' }))
+        return
+      }
+
       // Validate inputs to prevent command injection
       try {
         validateTmuxSession(session.tmuxSession)
@@ -1951,15 +2421,18 @@ function handleHttpRequest(req: IncomingMessage, res: ServerResponse) {
       }
 
       // Kill existing tmux session if it exists (ignore errors)
-      execFile('tmux', ['kill-session', '-t', session.tmuxSession], EXEC_OPTIONS, () => {
+      // Capture tmuxSession as const since it's already validated above
+      const tmuxSession = session.tmuxSession
+      execFile('tmux', ['kill-session', '-t', tmuxSession], EXEC_OPTIONS, () => {
         // Respawn tmux session with claude using execFile
+        // NOTE: Must wrap in bash -c to ensure PATH is properly exported.
         execFile('tmux', [
           'new-session',
           '-d',
-          '-s', session.tmuxSession,
+          '-s', tmuxSession,
           '-c', cwd,
-          `PATH=${EXEC_PATH} claude -c --permission-mode=bypassPermissions --dangerously-skip-permissions`
-        ], EXEC_OPTIONS, (error) => {
+          `bash -c 'export PATH="${EXEC_PATH}"; ${claudeCommand} -c --permission-mode=bypassPermissions --dangerously-skip-permissions'`
+        ], EXEC_OPTIONS, (error: Error | null) => {
           if (error) {
             res.writeHead(500, { 'Content-Type': 'application/json' })
             res.end(JSON.stringify({ ok: false, error: `Failed to restart: ${error.message}` }))
@@ -2220,6 +2693,9 @@ function main() {
   // Load saved sessions (for persistence across restarts)
   loadSessions()
 
+  // Load saved config (CLI command, etc.)
+  loadConfig()
+
   // Load saved text tiles
   loadTiles()
 
@@ -2276,18 +2752,16 @@ function main() {
     }
     ws.send(JSON.stringify(tilesMsg))
 
-    // Send recent history - filtered to only include events from current managed sessions
-    const activeClaudeSessionIds = new Set(
-      Array.from(managedSessions.values())
-        .map(s => s.claudeSessionId)
-        .filter(Boolean)
-    )
-    const filteredHistory = events
-      .filter(e => activeClaudeSessionIds.has(e.sessionId))
-      .slice(-50)
+    // Send recent history from ALL sessions, not just managed ones.
+    // This enables "external Claude" support: Claude instances started outside Vibecraft
+    // (in a regular terminal) will have their events included, allowing the client to
+    // create implicit managed sessions and 3D zones for them.
+    // Note: This may include events from unrelated/stale sessions, but the client handles
+    // deduplication and the benefit of supporting external Claude outweighs the extra data.
+    const recentHistory = events.slice(-100)
     const historyMsg: ServerMessage = {
       type: 'history',
-      payload: filteredHistory,
+      payload: recentHistory,
     }
     ws.send(JSON.stringify(historyMsg))
 
@@ -2345,6 +2819,9 @@ function main() {
 
     // Start working timeout checking (every 10 seconds)
     setInterval(checkWorkingTimeout, WORKING_CHECK_INTERVAL_MS)
+
+    // Start OpenCode health checking (every 5 seconds)
+    setInterval(() => checkOpenCodeHealth({ managedSessions, opencodeManager, broadcastSessions }), 5000)
 
     // Run initial health check to update session statuses
     checkSessionHealth()

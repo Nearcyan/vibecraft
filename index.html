@@ -99,6 +99,29 @@
           <!-- Populated by DrawMode.ts -->
         </div>
 
+        <!-- Replay Controls Panel -->
+        <div id="replay-panel" class="hidden">
+          <div class="replay-badge">Replay</div>
+          <div class="replay-divider"></div>
+          <button id="replay-prev" class="replay-btn" title="Previous event (Left Arrow)">⏮</button>
+          <button id="replay-play" class="replay-btn replay-btn-play" title="Play/Pause (Space)">▶</button>
+          <button id="replay-next" class="replay-btn" title="Next event (Right Arrow)">⏭</button>
+          <div class="replay-divider"></div>
+          <div class="replay-scrubber-container">
+            <input type="range" id="replay-scrubber" min="0" max="0" value="0" />
+          </div>
+          <span id="replay-time">0:00 / 0:00</span>
+          <span id="replay-event-counter">0 / 0</span>
+          <div class="replay-divider"></div>
+          <select id="replay-speed" title="Playback speed (S)">
+            <option value="0.5">0.5x</option>
+            <option value="1" selected>1x</option>
+            <option value="2">2x</option>
+            <option value="4">4x</option>
+          </select>
+          <button id="replay-exit" class="replay-btn replay-btn-exit" title="Return to live (Escape)">LIVE</button>
+        </div>
+
       </div>
 
       <!-- Right: Activity Feed -->
@@ -126,6 +149,9 @@
           </div>
         </div>
 
+        <!-- Plugin Panel -->
+        <div id="plugin-container"></div>
+
         <!-- Terminal output panel (hidden by default) -->
         <div id="terminal-panel" class="hidden">
           <div id="terminal-output"></div>
@@ -136,13 +162,16 @@
             <div id="feed-empty">
               <div id="feed-empty-icon">🛠️</div>
               <h3>Waiting for activity</h3>
-              <p>Start using Claude Code to see events here</p>
+              <p>Start using Agents to see events here</p>
             </div>
           </div>
           <button id="feed-scroll-bottom">↓ Jump to latest</button>
         </div>
 
         <div id="prompt-container">
+          <!-- Smart Suggestions -->
+          <div id="smart-suggestions" class="smart-suggestions hidden"></div>
+
           <div id="voice-transcript">
             <div class="transcript-label"><span class="recording-dot"></span> Listening...</div>
             <div id="voice-transcript-text"></div>
@@ -170,6 +199,14 @@
         </div>
 
         <div class="modal-field">
+          <label>Session Type</label>
+          <div class="session-type-tabs">
+            <button type="button" class="session-type-tab active" data-type="claude">Claude</button>
+            <button type="button" class="session-type-tab" data-type="opencode">OpenCode</button>
+          </div>
+        </div>
+
+        <div class="modal-field">
           <label for="session-cwd-input">Directory</label>
           <input type="text" id="session-cwd-input" placeholder="e.g. /home/user/my-project" autocomplete="off" />
           <div class="field-hint">Default: <code id="modal-default-cwd">~</code></div>
@@ -180,9 +217,23 @@
           <input type="text" id="session-name-input" placeholder="Auto-filled from directory..." autocomplete="off" />
         </div>
 
-        <div class="modal-field">
+        <!-- Claude Options -->
+        <div class="modal-field" id="claude-options">
+          <label>Model</label>
+          <div class="settings-select-row" style="margin-bottom: 12px">
+            <select id="session-opt-model" class="modal-select" style="width: 160px">
+              <option value="">Default</option>
+              <option value="sonnet">Sonnet</option>
+              <option value="opus">Opus</option>
+              <option value="haiku">Haiku</option>
+            </select>
+          </div>
           <label>Options</label>
           <div class="modal-checkboxes">
+            <label class="modal-checkbox">
+              <input type="checkbox" id="session-opt-thinking" />
+              <span class="checkbox-label">Extended thinking <code>--thinking</code></span>
+            </label>
             <label class="modal-checkbox">
               <input type="checkbox" id="session-opt-continue" />
               <span class="checkbox-label">Continue <code>-c</code></span>
@@ -195,7 +246,27 @@
               <input type="checkbox" id="session-opt-chrome" />
               <span class="checkbox-label">Chrome <code>--chrome</code></span>
             </label>
+            <label class="modal-checkbox">
+              <input type="checkbox" id="session-opt-worktree" />
+              <span class="checkbox-label">Isolate with git worktree</span>
+            </label>
           </div>
+          <div class="field-hint" id="worktree-hint">Creates a separate branch and working directory for isolation</div>
+        </div>
+
+        <!-- OpenCode Options -->
+        <div class="modal-field hidden" id="opencode-options">
+          <label for="session-opencode-provider">Provider</label>
+          <select id="session-opencode-provider" class="modal-select">
+            <option value="">-- Select Provider --</option>
+          </select>
+        </div>
+
+        <div class="modal-field hidden" id="opencode-model-field">
+          <label for="session-opencode-model">Model</label>
+          <select id="session-opencode-model" class="modal-select" disabled>
+            <option value="">-- Select Provider First --</option>
+          </select>
         </div>
 
         <div class="modal-actions">
@@ -210,6 +281,23 @@
       <div class="modal-content">
         <div class="modal-header">
           <h3>Settings</h3>
+        </div>
+
+        <div class="modal-field">
+          <label>Character</label>
+          <div class="settings-select-row">
+            <select id="settings-character" class="settings-select">
+              <option value="robot">Robot</option>
+              <option value="flower">Flower</option>
+              <option value="rick">Rick</option>
+              <option value="morty">Morty</option>
+              <option value="ninja">Ninja</option>
+              <option value="wizard">Wizard</option>
+              <option value="afrosamurai">Afro Samurai</option>
+              <option value="pacman">Pacman</option>
+            </select>
+            <span class="field-hint-inline">Character appearance</span>
+          </div>
         </div>
 
         <div class="modal-field">
@@ -260,9 +348,18 @@
         </div>
 
         <div class="modal-field">
+          <label>CLI Command</label>
+          <div class="settings-command-row">
+            <input type="text" id="settings-cli-command" value="claude" placeholder="claude" />
+          </div>
+          <div class="field-hint">Command to spawn new sessions (e.g., "claude" or "happy"). Takes effect immediately.</div>
+        </div>
+
+        <div class="modal-field">
           <label>Sessions</label>
           <div class="settings-actions">
             <button type="button" class="settings-action-btn" id="settings-refresh-sessions">🔄 Refresh Sessions</button>
+            <button type="button" class="settings-action-btn" id="settings-replay-session">⏪ Replay History</button>
           </div>
         </div>
 
@@ -306,7 +403,7 @@
 
         <div class="about-section">
           <div class="about-section-title">Troubleshooting</div>
-          <p class="about-help-text">If a zone gets stuck, Claude Code may be waiting for input or in an unknown state. Attach to the tmux session to see what's happening:</p>
+          <p class="about-help-text">If a zone gets stuck, the agent may be waiting for input or in an unknown state.</p>
           <div class="about-commands">
             <div class="about-cmd"><code>tmux ls</code><span>List sessions</span></div>
             <div class="about-cmd"><code>tmux attach -t <em>session</em></code><span>Attach to session</span></div>
@@ -338,7 +435,7 @@
       <div class="modal-content question-modal-content">
         <div class="modal-header">
           <span class="question-badge" id="question-badge">Question</span>
-          <h3 id="question-header">Claude needs input</h3>
+          <h3 id="question-header">Agent needs input</h3>
         </div>
 
         <div class="question-text" id="question-text"></div>
@@ -425,7 +522,7 @@
           <h3>Zone Not Responding</h3>
         </div>
         <p class="zone-timeout-text">
-          The zone is taking longer than expected to start. Claude Code may be stuck or waiting for input.
+          The zone is taking longer than expected to start. The agent may be stuck or waiting for input.
         </p>
         <div class="about-section">
           <div class="about-section-title">Troubleshooting</div>
@@ -434,7 +531,7 @@
             <div class="about-cmd"><code>tmux attach -t <em>session</em></code><span>See what's happening</span></div>
           </div>
         </div>
-        <p class="zone-timeout-hint">Also ensure your Claude Code is up to date.</p>
+        <p class="zone-timeout-hint">Also ensure your agent is up to date.</p>
         <div class="modal-actions">
           <button type="button" class="modal-btn modal-btn-cancel" id="zone-timeout-close">Close</button>
         </div>

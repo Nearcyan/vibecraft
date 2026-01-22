@@ -155,10 +155,75 @@ interface SynthConfig {
   release: number
 }
 
+// Sound categories for UI organization
+export const SOUND_CATEGORIES: Record<string, { label: string; sounds: SoundName[] }> = {
+  tools: {
+    label: 'Tools',
+    sounds: ['read', 'write', 'edit', 'bash', 'grep', 'webfetch', 'task', 'todo', 'success', 'error'],
+  },
+  events: {
+    label: 'Session Events',
+    sounds: ['prompt', 'stop', 'thinking', 'spawn', 'despawn', 'notification'],
+  },
+  zones: {
+    label: 'Zones',
+    sounds: ['zone_create', 'zone_delete', 'focus'],
+  },
+  ui: {
+    label: 'UI',
+    sounds: ['click', 'modal_open', 'modal_confirm', 'modal_cancel', 'walking', 'hover'],
+  },
+  voice: {
+    label: 'Voice',
+    sounds: ['voice_start', 'voice_stop'],
+  },
+  special: {
+    label: 'Special',
+    sounds: ['git_commit', 'intro', 'clear'],
+  },
+}
+
+// Human-readable labels for sounds
+export const SOUND_LABELS: Record<SoundName, string> = {
+  read: 'Read File',
+  write: 'Write File',
+  edit: 'Edit File',
+  bash: 'Bash Command',
+  grep: 'Search (Grep)',
+  glob: 'Search (Glob)',
+  webfetch: 'Web Fetch',
+  websearch: 'Web Search',
+  task: 'Task/Agent',
+  todo: 'Todo Update',
+  git_commit: 'Git Commit',
+  clear: 'Clear',
+  success: 'Success',
+  error: 'Error',
+  walking: 'Walking',
+  focus: 'Zone Focus',
+  click: 'Click',
+  modal_open: 'Modal Open',
+  modal_cancel: 'Modal Cancel',
+  modal_confirm: 'Modal Confirm',
+  hover: 'Hover',
+  spawn: 'Agent Spawn',
+  despawn: 'Agent Despawn',
+  zone_create: 'Zone Create',
+  zone_delete: 'Zone Delete',
+  prompt: 'Prompt Submit',
+  stop: 'Session Stop',
+  notification: 'Notification',
+  thinking: 'Thinking',
+  voice_start: 'Voice Start',
+  voice_stop: 'Voice Stop',
+  intro: 'Startup',
+}
+
 class SoundManager {
   private initialized = false
   private enabled = true
   private volume = 0.7 // 0-1 (maps to master gain)
+  private mutedSounds: Set<SoundName> = new Set()
 
   // Synth pools by oscillator type (reduces GC)
   private synthPools: Map<OscType, Tone.Synth[]> = new Map([
@@ -232,6 +297,56 @@ class SoundManager {
   }
 
   // ============================================
+  // Per-Sound Muting
+  // ============================================
+
+  /**
+   * Mute a specific sound
+   */
+  muteSound(name: SoundName): void {
+    this.mutedSounds.add(name)
+  }
+
+  /**
+   * Unmute a specific sound
+   */
+  unmuteSound(name: SoundName): void {
+    this.mutedSounds.delete(name)
+  }
+
+  /**
+   * Set whether a specific sound is muted
+   */
+  setSoundMuted(name: SoundName, muted: boolean): void {
+    if (muted) {
+      this.mutedSounds.add(name)
+    } else {
+      this.mutedSounds.delete(name)
+    }
+  }
+
+  /**
+   * Check if a specific sound is muted
+   */
+  isSoundMuted(name: SoundName): boolean {
+    return this.mutedSounds.has(name)
+  }
+
+  /**
+   * Get all muted sounds
+   */
+  getMutedSounds(): SoundName[] {
+    return Array.from(this.mutedSounds)
+  }
+
+  /**
+   * Set all muted sounds at once (replaces current muted set)
+   */
+  setMutedSounds(sounds: SoundName[]): void {
+    this.mutedSounds = new Set(sounds)
+  }
+
+  // ============================================
   // Spatial Audio Configuration
   // ============================================
 
@@ -281,6 +396,9 @@ class SoundManager {
    */
   play(name: SoundName, options?: SoundPlayOptions): void {
     if (!this.initialized || !this.enabled) return
+
+    // Check if this specific sound is muted
+    if (this.mutedSounds.has(name)) return
 
     const soundFn = this.sounds[name]
     if (!soundFn) {
@@ -685,25 +803,50 @@ class SoundManager {
     // === SPECIAL COMMANDS ===
 
     git_commit: () => {
-      // Git commit - satisfying "saved" fanfare with harmonic resolution
-      // Major chord arpeggio ascending then resolving (G→B→D→G)
+      // Git commit - EPIC celebration fanfare!
+      // Sub-bass hit + Major chord arpeggio (G→B→D→G) + rich shimmer + sparkle trail
+
+      // Sub-bass hit (foundation)
+      const bass = this.createDisposableSynth(
+        { type: 'sine', attack: 0.01, decay: 0.4, sustain: 0, release: 0.3 },
+        VOL.NORMAL
+      )
+      bass.triggerAttackRelease('G1', '4n')
+
+      // Main arpeggio chord (G major ascending)
       const synth = this.createDisposablePolySynth(
-        { type: 'triangle', attack: 0.02, decay: 0.25, sustain: 0.15, release: 0.4 },
+        { type: 'triangle', attack: 0.02, decay: 0.3, sustain: 0.2, release: 0.5 },
         VOL.PROMINENT,
-        1200
+        2000
       )
       const now = Tone.now()
       synth.triggerAttackRelease('G3', '8n', now)
       synth.triggerAttackRelease('B3', '8n', now + 0.08)
       synth.triggerAttackRelease('D4', '8n', now + 0.16)
-      synth.triggerAttackRelease('G4', '4n', now + 0.24)  // Hold the resolution
+      synth.triggerAttackRelease('G4', '4n', now + 0.24)  // Resolution
 
-      // Subtle shimmer on top
-      const shimmer = this.createDisposableSynth(
-        { type: 'sine', attack: 0.1, decay: 0.3, sustain: 0, release: 0.3 },
-        VOL.QUIET
+      // Add the 5th for richer chord (D5)
+      synth.triggerAttackRelease('D5', '4n', now + 0.28)
+
+      // Rich shimmer layer (warmer, longer)
+      const shimmer = this.createDisposablePolySynth(
+        { type: 'sine', attack: 0.15, decay: 0.5, sustain: 0.1, release: 0.6 },
+        VOL.QUIET,
+        1800
       )
-      setTimeout(() => shimmer.triggerAttackRelease('D5', '8n'), 300)
+      setTimeout(() => {
+        shimmer.triggerAttackRelease(['D5', 'G5'], '4n')
+      }, 280)
+
+      // Sparkle trail (high sine arpeggios)
+      const sparkle = this.createDisposableSynth(
+        { type: 'sine', attack: 0.01, decay: 0.08, sustain: 0, release: 0.1 },
+        VOL.QUIET - 4
+      )
+      const sparkleNotes = ['G5', 'B5', 'D6', 'G6']
+      sparkleNotes.forEach((note, i) => {
+        setTimeout(() => sparkle.triggerAttackRelease(note, '64n'), 400 + i * 60)
+      })
     },
 
     // === DRAW MODE ===

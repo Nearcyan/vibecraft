@@ -273,3 +273,53 @@
   border-color: rgba(167, 139, 250, 0.4);
   color: #c4b5fd;
 }
+
+/* New Session card button */
+.session-item.new-session-card {
+  background: rgba(74, 222, 128, 0.08);
+  border: 1px dashed rgba(74, 222, 128, 0.3);
+  justify-content: center;
+}
+
+.session-item.new-session-card:hover {
+  background: rgba(74, 222, 128, 0.15);
+  border-color: rgba(74, 222, 128, 0.5);
+}
+
+.session-item.new-session-card .session-icon {
+  color: #4ade80;
+}
+
+.session-item.new-session-card .session-name {
+  color: #4ade80;
+}
+
+/* Badge for external/implicit sessions */
+.session-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 4px;
+  font-size: 9px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  border-radius: 3px;
+  margin-left: 6px;
+  vertical-align: middle;
+}
+
+.session-badge.external {
+  background: rgba(147, 197, 253, 0.2);
+  border: 1px solid rgba(147, 197, 253, 0.3);
+  color: #93c5fd;
+}
+
+/* Token display */
+.session-tokens {
+  font-size: 10px;
+  color: #22d3ee;
+  font-family: var(--font-mono, monospace);
+  margin-top: 1px;
+  opacity: 0.8;
+}

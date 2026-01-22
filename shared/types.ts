@@ -160,7 +160,7 @@ export type ServerMessage =
   | { type: 'history'; payload: ClaudeEvent[] }
   | { type: 'connected'; payload: { sessionId: string } }
   | { type: 'error'; payload: { message: string } }
-  | { type: 'tokens'; payload: { session: string; current: number; cumulative: number } }
+  | { type: 'tokens'; payload: { session: string; sessionId?: string; current: number; cumulative: number } }
   | { type: 'sessions'; payload: ManagedSession[] }
   | { type: 'session_update'; payload: ManagedSession }
   | { type: 'permission_prompt'; payload: { sessionId: string; tool: string; context: string; options: PermissionOption[] } }
@@ -260,21 +260,29 @@ export interface TaskToolInput {
 // Session Management (Orchestration)
 // ============================================================================
 
-/** Status of a managed Claude session */
+/** Status of a managed session */
 export type SessionStatus = 'idle' | 'working' | 'waiting' | 'offline'
 
-/** A managed Claude session */
+/** Source of auto-detected project name */
+export type ProjectNameSource = 'package.json' | 'pyproject.toml' | 'git-remote' | 'directory'
+
+/** Session type discriminator */
+export type SessionType = 'claude' | 'opencode'
+
+/** A managed session (Claude or OpenCode) */
 export interface ManagedSession {
+  /** Session type - 'claude' for Claude Code, 'opencode' for OpenCode */
+  sessionType?: SessionType
   /** Our internal ID (UUID) */
   id: string
   /** User-friendly name ("Frontend", "Tests") */
   name: string
-  /** Actual tmux session name */
-  tmuxSession: string
   /** Current status */
   status: SessionStatus
   /** Claude Code session ID (from events, may differ from our ID) */
   claudeSessionId?: string
+  /** Actual tmux session name (Claude only, undefined for OpenCode) */
+  tmuxSession?: string
   /** Creation timestamp */
   createdAt: number
   /** Last activity timestamp */
@@ -295,6 +303,31 @@ export interface ManagedSession {
     q: number
     r: number
   }
+  /** Git worktree info (if session uses isolated worktree) */
+  worktree?: {
+    /** Path to the worktree directory */
+    path: string
+    /** Branch name created for this worktree */
+    branch: string
+    /** Original repository path */
+    originalRepo: string
+  }
+  /** Whether this is an implicit session (external Claude, no tmux control) */
+  implicit?: boolean
+  /** Auto-detected project name (from package.json, pyproject.toml, git remote, or directory) */
+  projectName?: string
+  /** Source of the detected project name */
+  projectSource?: ProjectNameSource
+  /** OpenCode-specific: Port the OpenCode server is running on */
+  opencodePort?: number
+  /** OpenCode-specific: Session ID from OpenCode */
+  opencodeSessionId?: string
+  /** OpenCode-specific: Server URL */
+  opencodeServerUrl?: string
+  /** OpenCode-specific: Provider ID (e.g., 'anthropic', 'openai') */
+  providerID?: string
+  /** OpenCode-specific: Model ID being used */
+  modelID?: string
 }
 
 /** Git repository status */
@@ -356,7 +389,16 @@ export interface CreateSessionRequest {
     continue?: boolean        // -c (continue last conversation)
     skipPermissions?: boolean  // --dangerously-skip-permissions
     chrome?: boolean        // --chrome
+    worktree?: boolean       // Create isolated git worktree
   }
+}
+
+/** Request to create an implicit session (external Claude, no tmux control) */
+export interface CreateImplicitSessionRequest {
+  /** Claude Code session ID from events */
+  claudeSessionId: string
+  /** Working directory (from event cwd) */
+  cwd?: string
 }
 
 /** Request to update a session */
@@ -448,4 +490,105 @@ export const DEFAULT_CONFIG: VibecraftConfig = {
   eventsFile: './data/events.jsonl',
   maxEventsInMemory: 1000,
   debug: false,
+}
+
+// ============================================================================
+// OpenCode Integration
+// ============================================================================
+
+// Note: OpenCode sessions use the same ManagedSession interface with sessionType='opencode'
+// and the opencode* fields populated. Claude sessions have sessionType='claude' (or undefined
+// for backwards compatibility) with tmuxSession populated.
+
+export type OpenCodeEventType =
+  | 'message.part.updated'
+  | 'message.updated'
+  | 'session.status'
+  | 'session.created'
+  | 'session.updated'
+  | 'session.diff'
+  | 'session.error'
+  | 'session.idle'
+  | 'permission.asked'
+  | 'server.connected'
+  | 'server.heartbeat'
+  | 'file.watcher.updated'
+
+export interface OpenCodeEvent {
+  type: OpenCodeEventType
+  properties?: {
+    sessionID?: string
+    message?: {
+      content?: {
+        parts?: Array<{
+          type: string
+          text?: string
+          tool?: string
+        }>
+        text?: string
+      }
+    }
+    part?: {
+      id?: string
+      type: 'text' | 'tool' | 'reasoning' | 'step-start' | 'step-finish'
+      tool?: string
+      state?: {
+        status: 'started' | 'completed' | 'failed'
+        input?: Record<string, unknown>
+        output?: Record<string, unknown>
+        success?: boolean
+      }
+      text?: string
+      time?: {
+        start?: number
+        end?: number
+      }
+    }
+    diff?: {
+      summary?: string
+    }
+    error?: {
+      message?: string
+    }
+    permission?: {
+      permission: string
+      patterns?: string[]
+    }
+    cwd?: string
+  }
+}
+
+export const OPENCODE_TOOL_STATION_MAP: Record<string, StationType> = {
+  read: 'bookshelf',
+  write: 'desk',
+  edit: 'workbench',
+  bash: 'terminal',
+  glob: 'scanner',
+  grep: 'scanner',
+  websearch: 'antenna',
+  webfetch: 'antenna',
+  task: 'portal',
+  todowrite: 'taskboard',
+  notebookedit: 'desk',
+}
+
+export function getStationForOpenCodeTool(tool: string): StationType {
+  return OPENCODE_TOOL_STATION_MAP[tool.toLowerCase()] ?? 'center'
+}
+
+export function mapOpenCodeToolToVibecraft(opencodeTool: string): ToolName {
+  const mapping: Record<string, ToolName> = {
+    read: 'Read',
+    write: 'Write',
+    edit: 'Edit',
+    bash: 'Bash',
+    glob: 'Glob',
+    grep: 'Grep',
+    websearch: 'WebSearch',
+    webfetch: 'WebFetch',
+    task: 'Task',
+    todowrite: 'TodoWrite',
+    notebookedit: 'NotebookEdit',
+  }
+  return mapping[opencodeTool.toLowerCase()] ?? (opencodeTool as ToolName)
 }
