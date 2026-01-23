@@ -78,7 +78,7 @@ export interface KeyboardShortcutContext {
   onGoToNextAttention: () => void
   onUpdateAttentionBadge: () => void
   onSetUserChangedCamera: (value: boolean) => void
-  onInterruptSession: (sessionName: string) => void
+  onInterruptSession: (sessionId: string, sessionName: string) => void
 }
 
 // ============================================================================
@@ -112,7 +112,7 @@ export function setupKeyboardShortcuts(ctx: KeyboardShortcutContext): void {
       const selectedSession = ctx.getSelectedManagedSession()
       if (selectedSession && selectedSession.status === 'working') {
         e.preventDefault()
-        ctx.onInterruptSession(selectedSession.name)
+        ctx.onInterruptSession(selectedSession.id, selectedSession.name)
         return
       }
 

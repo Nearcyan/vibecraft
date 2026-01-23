@@ -1900,7 +1900,6 @@ function handleEvent(event: ClaudeEvent) {
 // ============================================================================
 
 const PROMPT_URL = `${API_URL}/prompt`
-const CANCEL_URL = `${API_URL}/cancel`
 const CONFIG_URL = `${API_URL}/config`
 
 async function fetchConfig() {
@@ -1920,7 +1919,7 @@ async function fetchConfig() {
  * Interrupt (Ctrl+C) the currently selected session
  * Called from keyboard shortcut handler
  */
-async function interruptSession(sessionName: string): Promise<void> {
+async function interruptSession(sessionId: string, sessionName: string): Promise<void> {
   // Show toast immediately
   toast.info(`Interrupt sent to ${sessionName}`, {
     icon: '⛔',
@@ -1929,8 +1928,7 @@ async function interruptSession(sessionName: string): Promise<void> {
   })
 
   try {
-    const response = await fetch(CANCEL_URL, { method: 'POST' })
-    const data = await response.json()
+    const data = await sessionAPI.cancelSession(sessionId)
 
     if (!data.ok) {
       toast.error(data.error || 'Interrupt failed', {
@@ -2034,13 +2032,22 @@ function setupPromptForm() {
   // Cancel button handler
   if (cancelBtn) {
     cancelBtn.addEventListener('click', async () => {
+      // Get the currently selected session
+      const sessionId = state.selectedManagedSession
+      if (!sessionId) {
+        if (status) {
+          status.textContent = 'No session selected'
+          status.className = 'error'
+        }
+        return
+      }
+
       if (status) {
         status.textContent = 'Cancelling...'
         status.className = ''
       }
       try {
-        const response = await fetch(CANCEL_URL, { method: 'POST' })
-        const data = await response.json()
+        const data = await sessionAPI.cancelSession(sessionId)
         if (status) {
           if (data.ok) {
             status.textContent = 'Cancelled!'
@@ -2699,20 +2706,40 @@ function init() {
         // Proactively create zone if it doesn't exist yet
         // This handles sessions that have no recent events in history
         if (state.scene && !state.scene.zones.has(session.claudeSessionId)) {
-          // Use saved position if available
+          // Use saved position if available, then check pendingZoneHints from click
           let hintPosition: { x: number; z: number } | undefined
           if (session.zonePosition) {
             const cartesian = state.scene.hexGrid.axialToCartesian(session.zonePosition)
             hintPosition = { x: cartesian.x, z: cartesian.z }
             console.log(`Restoring zone for "${session.name}" at saved position`, session.zonePosition)
           } else {
-            console.log(`Creating zone for session "${session.name}" (no recent events in history)`)
+            // Check pendingZoneHints for click position
+            const pendingHint = pendingZoneHints.get(session.name)
+            if (pendingHint) {
+              hintPosition = pendingHint
+              pendingZoneHints.delete(session.name)
+            } else {
+              console.log(`Creating zone for session "${session.name}" (no recent events in history)`)
+            }
           }
           const zone = state.scene.createZone(session.claudeSessionId, { hintPosition })
 
           // Play zone creation sound
           if (state.soundEnabled) {
             soundManager.play('zone_create', { zoneId: session.claudeSessionId })
+          }
+
+          // Clean up pending zone now that real zone exists
+          const pendingZoneId = pendingZonesToCleanup.get(session.name)
+          if (pendingZoneId) {
+            state.scene.removePendingZone(pendingZoneId)
+            pendingZonesToCleanup.delete(session.name)
+            // Clear the timeout since zone was created successfully
+            const timeoutId = pendingZoneTimeouts.get(pendingZoneId)
+            if (timeoutId) {
+              clearTimeout(timeoutId)
+              pendingZoneTimeouts.delete(pendingZoneId)
+            }
           }
 
           // Create Claude entity for this zone

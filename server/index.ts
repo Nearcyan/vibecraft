@@ -109,6 +109,15 @@ const EXEC_PATH = [
 /** Options for exec() with extended PATH */
 const EXEC_OPTIONS = { env: { ...process.env, PATH: EXEC_PATH } }
 
+/** Minimal PATH for tmux command strings (avoids issues with very long PATH on WSL) */
+const TMUX_CMD_PATH = [
+  `${HOME}/.local/bin`,
+  '/opt/homebrew/bin',
+  '/usr/local/bin',
+  '/usr/bin',
+  '/bin',
+].join(':')
+
 /** Deepgram API key from environment */
 const DEEPGRAM_API_KEY_ENV = 'DEEPGRAM_API_KEY'
 
@@ -804,7 +813,7 @@ function createSession(options: CreateSessionRequest = {}): Promise<ManagedSessi
       '-d',
       '-s', tmuxSession,
       '-c', cwd,
-      `PATH=${EXEC_PATH} ${claudeCmd}`
+      `PATH=${TMUX_CMD_PATH} ${claudeCmd}`
     ], EXEC_OPTIONS, (error) => {
       if (error) {
         log(`Failed to spawn session: ${error.message}`)
@@ -1300,7 +1309,58 @@ function addEvent(event: ClaudeEvent) {
   }
 
   // Update managed session status based on event
-  const managedSession = findManagedSession(event.sessionId)
+  let managedSession = findManagedSession(event.sessionId)
+
+  // AUTO-LINK: If no mapping exists, try to match by tmuxSession (definitive) or cwd (heuristic fallback)
+  // Only auto-link if the event comes from a vibecraft-managed tmux session (name starts with 'vibecraft-')
+  const isVibecraftSession = event.tmuxSession?.startsWith('vibecraft-') ?? false
+
+  if (!managedSession && isVibecraftSession) {
+    let bestMatch: ManagedSession | null = null
+    let matchMethod = ''
+
+    // First, try definitive match by tmuxSession (most reliable)
+    for (const session of managedSessions.values()) {
+      if (session.tmuxSession === event.tmuxSession && session.status !== 'offline') {
+        bestMatch = session
+        matchMethod = 'tmuxSession'
+        break // Definitive match, no need to continue
+      }
+    }
+
+    // Fallback: match by cwd (heuristic - only for vibecraft sessions that somehow don't match by tmuxSession)
+    if (!bestMatch && event.cwd) {
+      let bestScore = -1
+      for (const session of managedSessions.values()) {
+        if (session.cwd === event.cwd && session.status !== 'offline') {
+          // Score: working=2, idle=1; add recency bonus
+          const statusScore = session.status === 'working' ? 2 : 1
+          const recencyScore = session.lastActivity / 1e12 // normalize timestamp
+          const score = statusScore + recencyScore
+          if (score > bestScore) {
+            bestScore = score
+            bestMatch = session
+            matchMethod = 'cwd'
+          }
+        }
+      }
+    }
+
+    if (bestMatch) {
+      // Don't overwrite if the managed session already has a different Claude session linked
+      if (bestMatch.claudeSessionId && bestMatch.claudeSessionId !== event.sessionId) {
+        log(`Ignoring auto-link: "${bestMatch.name}" already linked to Claude session ${bestMatch.claudeSessionId.slice(0, 8)}, not ${event.sessionId.slice(0, 8)}`)
+      } else {
+        log(`Auto-linking Claude session ${event.sessionId.slice(0, 8)} to "${bestMatch.name}" (matched by ${matchMethod})`)
+        linkClaudeSession(event.sessionId, bestMatch.id)
+        bestMatch.claudeSessionId = event.sessionId
+        managedSession = bestMatch
+        saveSessions()
+        broadcastSessions()
+      }
+    }
+  }
+
   if (managedSession) {
     const prevStatus = managedSession.status
     managedSession.lastActivity = Date.now() // Use current time for accurate timeout tracking
@@ -1958,7 +2018,7 @@ function handleHttpRequest(req: IncomingMessage, res: ServerResponse) {
           '-d',
           '-s', session.tmuxSession,
           '-c', cwd,
-          `PATH=${EXEC_PATH} claude -c --permission-mode=bypassPermissions --dangerously-skip-permissions`
+          `PATH=${TMUX_CMD_PATH} claude -c --permission-mode=bypassPermissions --dangerously-skip-permissions`
         ], EXEC_OPTIONS, (error) => {
           if (error) {
             res.writeHead(500, { 'Content-Type': 'application/json' })
