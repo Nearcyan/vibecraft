@@ -22,6 +22,7 @@ import type {
   PostToolUseEvent,
   StopEvent,
   UserPromptSubmitEvent,
+  InterInstanceMessageEvent,
 } from '../../shared/types'
 import type { WorkshopScene } from '../scene/WorkshopScene'
 import type { FeedManager } from '../ui/FeedManager'
@@ -77,6 +78,7 @@ export interface EventTypeMap {
   'user_prompt_submit': UserPromptSubmitEvent
   'session_start': ClaudeEvent
   'notification': ClaudeEvent
+  'inter_instance_message': InterInstanceMessageEvent
 }
 
 export type EventType = keyof EventTypeMap

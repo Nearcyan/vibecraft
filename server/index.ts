@@ -25,6 +25,7 @@ import type {
   ClientMessage,
   PreToolUseEvent,
   PostToolUseEvent,
+  StopEvent,
   ManagedSession,
   CreateSessionRequest,
   UpdateSessionRequest,
@@ -33,6 +34,7 @@ import type {
   TextTile,
   CreateTextTileRequest,
   UpdateTextTileRequest,
+  InterInstanceMessageEvent,
 } from '../shared/types.js'
 import { DEFAULTS } from '../shared/defaults.js'
 import { GitStatusManager } from './GitStatusManager.js'
@@ -192,13 +194,25 @@ function validateTmuxSession(name: string): string {
 }
 
 /**
- * Promisified execFile helper
+ * Promisified execFile helper (fire and forget)
  */
 function execFileAsync(cmd: string, args: string[]): Promise<void> {
   return new Promise((resolve, reject) => {
     execFile(cmd, args, EXEC_OPTIONS, (error) => {
       if (error) reject(error)
       else resolve()
+    })
+  })
+}
+
+/**
+ * Promisified execFile that captures stdout
+ */
+function execFileWithOutput(cmd: string, args: string[]): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, EXEC_OPTIONS, (error, stdout, stderr) => {
+      if (error) reject(error)
+      else resolve({ stdout: stdout || '', stderr: stderr || '' })
     })
   })
 }
@@ -235,6 +249,12 @@ async function sendToTmuxSafe(tmuxSession: string, text: string): Promise<void> 
   // Validate session name
   validateTmuxSession(tmuxSession)
 
+  // Validate message size - stay under tmux buffer limits with small headroom
+  const MAX_MESSAGE_SIZE = 49900 // ~49.9KB, just under typical 50KB tmux buffer limit
+  if (text.length > MAX_MESSAGE_SIZE) {
+    throw new Error(`Message too large (${text.length} chars, max ${MAX_MESSAGE_SIZE})`)
+  }
+
   // Create temp file with cryptographically secure random name
   const tempFile = `/tmp/vibecraft-prompt-${Date.now()}-${randomBytes(16).toString('hex')}.txt`
   writeFileSync(tempFile, text)
@@ -244,8 +264,12 @@ async function sendToTmuxSafe(tmuxSession: string, text: string): Promise<void> 
     await execFileAsync('tmux', ['load-buffer', tempFile])
     // Paste buffer into session
     await execFileAsync('tmux', ['paste-buffer', '-t', tmuxSession])
-    // Send Enter to submit
-    await new Promise(r => setTimeout(r, 100)) // Small delay like original
+    // Send Enter to submit - scale delay with message length
+    // Claude Code needs time to process large pastes before accepting Enter
+    const baseDelay = 100
+    const delayPerKb = 100 // +100ms per 1000 characters
+    const scaledDelay = baseDelay + Math.floor(text.length / 1000) * delayPerKb
+    await new Promise(r => setTimeout(r, scaledDelay))
     await execFileAsync('tmux', ['send-keys', '-t', tmuxSession, 'Enter'])
   } finally {
     // Clean up temp file
@@ -254,6 +278,405 @@ async function sendToTmuxSafe(tmuxSession: string, text: string): Promise<void> 
     } catch {
       // Ignore cleanup errors
     }
+  }
+}
+
+// ============================================================================
+// Inter-Instance Messaging
+// ============================================================================
+
+/**
+ * Parse @mentions from text.
+ * Supports: @SessionName message or @"Session Name" message for names with spaces.
+ * Also supports multi-recipient: @Zone1 @Zone2 @Zone3 message (same message to all)
+ * Returns array of { sessionName, message } objects.
+ */
+function parseMentions(text: string): Array<{ sessionName: string; message: string }> {
+  const results: Array<{ sessionName: string; message: string }> = []
+  const reservedCommands = ['who', 'induct']
+
+  // Only parse @mentions that appear at the START of a line
+  // This prevents matching explanatory text like "use @SessionName to..."
+  const lines = text.split('\n')
+
+  for (const line of lines) {
+    const trimmedLine = line.trim()
+    if (!trimmedLine.startsWith('@')) continue
+
+    // Extract all leading @mentions and the remaining message
+    const recipients: string[] = []
+    let remaining = trimmedLine
+
+    // Pattern for @mentions: @"quoted name" or @simple-name
+    const mentionPattern = /^@(?:"([^"]+)"|(\[\w-]+(?:\s*\(\d+\))?))\s*/
+
+    while (remaining.startsWith('@')) {
+      // Try quoted name first: @"Name With Spaces"
+      const quotedMatch = remaining.match(/^@"([^"]+)"\s*/)
+      if (quotedMatch) {
+        const name = quotedMatch[1].trim()
+        if (!reservedCommands.includes(name.toLowerCase())) {
+          recipients.push(name)
+        }
+        remaining = remaining.slice(quotedMatch[0].length)
+        continue
+      }
+
+      // Try simple name: @SimpleName or @Name-With-Hyphens
+      const simpleMatch = remaining.match(/^@([\w-]+(?:\s*\(\d+\))?)\s*/)
+      if (simpleMatch) {
+        const name = simpleMatch[1].trim()
+        if (!reservedCommands.includes(name.toLowerCase())) {
+          recipients.push(name)
+        }
+        remaining = remaining.slice(simpleMatch[0].length)
+        continue
+      }
+
+      // No valid @mention found, break
+      break
+    }
+
+    // If we have recipients and a message, add them all
+    const message = remaining.trim()
+    if (recipients.length > 0 && message.length > 0) {
+      for (const recipient of recipients) {
+        results.push({
+          sessionName: recipient,
+          message: message
+        })
+      }
+    }
+  }
+
+  return results
+}
+
+/**
+ * Check if text contains @who command as an intentional command
+ * Only matches if @who appears alone at the start of a line
+ * to avoid matching explanatory text like "use @who to see sessions"
+ */
+function hasWhoCommand(text: string): boolean {
+  // Check each line - @who must be the entire line (with optional whitespace)
+  const lines = text.split('\n')
+  for (const line of lines) {
+    if (/^\s*@who\s*$/i.test(line)) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Check if text contains @induct command
+ * Only matches if @induct appears alone at the start of a line
+ */
+function hasInductCommand(text: string): boolean {
+  const lines = text.split('\n')
+  for (const line of lines) {
+    if (/^\s*@induct\s*$/i.test(line)) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Handle the @induct command - resend induction message to a session
+ */
+async function handleInductCommand(session: ManagedSession): Promise<void> {
+  log(`Resending induction to ${session.name}`)
+  await sendVibecraftInstructions(session)
+}
+
+/**
+ * Format an inter-instance message with attribution
+ */
+function formatInterInstanceMessage(sourceName: string, message: string): string {
+  const replyTag = sourceName.includes(' ') ? `"${sourceName}"` : sourceName
+  return `[Message from: ${sourceName}]
+${message}
+(Reply: @${replyTag})
+---`
+}
+
+/**
+ * Find a managed session by name (case-insensitive)
+ */
+function findSessionByName(name: string): ManagedSession | undefined {
+  const lowerName = name.toLowerCase()
+  for (const session of managedSessions.values()) {
+    if (session.name.toLowerCase() === lowerName) {
+      return session
+    }
+  }
+  return undefined
+}
+
+/**
+ * Generate a unique session name by appending -2, -3, etc. if name exists
+ */
+function getUniqueName(baseName: string): string {
+  // Trim input to avoid whitespace issues
+  const name = baseName.trim()
+
+  // If name doesn't exist, use it as-is
+  if (!findSessionByName(name)) {
+    return name
+  }
+
+  // Strip existing suffix like "-2" if present
+  const stripped = name.replace(/-\d+$/, '')
+
+  // Find the next available number
+  let counter = 2
+  while (findSessionByName(`${stripped}-${counter}`)) {
+    counter++
+  }
+
+  return `${stripped}-${counter}`
+}
+
+/**
+ * Send a system message back to a session (for errors/responses)
+ */
+async function sendSystemMessage(session: ManagedSession, message: string): Promise<void> {
+  try {
+    await sendToTmuxSafe(session.tmuxSession, message)
+    log(`System message sent to ${session.name}: ${message.slice(0, 50)}...`)
+  } catch (error) {
+    log(`Failed to send system message to ${session.name}: ${error}`)
+  }
+}
+
+/**
+ * Wait for Claude Code's prompt to appear in the tmux pane
+ * The ❯ character indicates Claude is ready for input
+ * Polls every 500ms for up to 30 seconds
+ */
+async function waitForClaudeReady(session: ManagedSession): Promise<void> {
+  const maxAttempts = 60  // 30 seconds max
+  const pollInterval = 500  // 500ms between checks
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const { stdout } = await execFileWithOutput('tmux', [
+        'capture-pane', '-t', session.tmuxSession, '-p', '-S', '-50'
+      ])
+
+      // Look for Claude's input prompt - indicates UI is ready
+      const hasPrompt = stdout.includes('❯')
+
+      // Debug: log first few attempts
+      if (attempt < 5 || attempt % 10 === 0) {
+        log(`Ready check #${attempt} for "${session.name}": prompt=${hasPrompt}, length=${stdout.length}`)
+      }
+
+      if (hasPrompt) {
+        log(`Claude ready (prompt detected) for "${session.name}" after ${attempt * pollInterval}ms`)
+        return
+      }
+    } catch (err) {
+      // tmux command failed, session might not exist yet
+      if (attempt < 5) {
+        log(`Ready check #${attempt} error for "${session.name}": ${err}`)
+      }
+    }
+
+    await new Promise(r => setTimeout(r, pollInterval))
+  }
+
+  // Timeout - send anyway with warning
+  log(`Warning: Prompt not detected for "${session.name}" after ${maxAttempts * pollInterval}ms, sending instructions anyway`)
+}
+
+/**
+ * Send Vibecraft instructions to a newly created session
+ */
+async function sendVibecraftInstructions(session: ManagedSession): Promise<void> {
+  const instructions = `[Vibecraft] You are "${session.name}". Inter-instance messaging enabled.
+- @SessionName message  → Send to session
+- @Name1 @Name2 message → Send to multiple (CC-style)
+- @all message          → Broadcast to all (use sparingly)
+- @Vibecraft message    → Send to operator/human
+- @who                  → List online sessions
+These work through your text output. Write @who or @Name, the system routes it. No tools/functions required.
+Note: Mentions only trigger at line start. Mid-line references are safe.
+- Protocol: ACK, WILCO, COMPLETE, NEGATIVE, STANDBY
+
+Only use mentions for new information. Acknowledgments don't need replies.
+Messages are limited to ~50KB. For large data, write to a file and share the path instead.
+
+Respond with your zone name, working directory, then "ready to work".`
+
+  await sendSystemMessage(session, instructions)
+  log(`Sent Vibecraft instructions to ${session.name}`)
+}
+
+/**
+ * Handle the @who command - list online sessions
+ */
+async function handleWhoCommand(sourceSession: ManagedSession): Promise<void> {
+  const onlineSessions = Array.from(managedSessions.values())
+    .filter(s => s.status !== 'offline')
+    .map((s, i) => `${i + 1}. ${s.name} (${s.status})`)
+    .join('\n')
+
+  const response = `[Online Sessions]
+
+${onlineSessions || '(No sessions online)'}
+
+Use @SessionName to message, or @all to broadcast.`
+
+  await sendSystemMessage(sourceSession, response)
+}
+
+/**
+ * Check for @all broadcast command
+ * Matches: @all message (at start of a line)
+ */
+function parseAllBroadcast(text: string): string | null {
+  const lines = text.split('\n')
+  for (const line of lines) {
+    const trimmedLine = line.trim()
+    const match = trimmedLine.match(/^@all\s+(.+)$/i)
+    if (match) {
+      return match[1].trim()
+    }
+  }
+  return null
+}
+
+/**
+ * Process @mentions in text and route messages to target sessions
+ */
+async function processInterInstanceMessages(
+  sourceSession: ManagedSession,
+  text: string
+): Promise<void> {
+  // Check for @who command (doesn't block other mentions)
+  if (hasWhoCommand(text)) {
+    await handleWhoCommand(sourceSession)
+  }
+
+  // Check for @induct command (resend induction to self)
+  if (hasInductCommand(text)) {
+    await handleInductCommand(sourceSession)
+  }
+
+  // Check for @all broadcast
+  const allMessage = parseAllBroadcast(text)
+  if (allMessage) {
+    const otherSessions = Array.from(managedSessions.values())
+      .filter(s => s.id !== sourceSession.id && s.status !== 'offline')
+
+    if (otherSessions.length === 0) {
+      await sendSystemMessage(sourceSession, '[System] No other sessions online to broadcast to.')
+      return
+    }
+
+    log(`Processing @all broadcast from ${sourceSession.name} to ${otherSessions.length} sessions`)
+
+    for (const targetSession of otherSessions) {
+      const event: InterInstanceMessageEvent = {
+        id: randomUUID(),
+        timestamp: Date.now(),
+        type: 'inter_instance_message',
+        sessionId: sourceSession.claudeSessionId || sourceSession.id,
+        cwd: sourceSession.cwd || process.cwd(),
+        sourceSessionId: sourceSession.claudeSessionId || sourceSession.id,
+        sourceSessionName: sourceSession.name,
+        targetSessionId: targetSession.claudeSessionId || targetSession.id,
+        targetSessionName: targetSession.name,
+        message: allMessage,
+        delivered: false,
+      }
+
+      queueMessage(targetSession, sourceSession.name, allMessage, event)
+    }
+    return
+  }
+
+  // Parse mentions
+  const mentions = parseMentions(text)
+  if (mentions.length === 0) return
+
+  log(`Processing ${mentions.length} @mentions from ${sourceSession.name}`)
+
+  for (const { sessionName, message } of mentions) {
+    // Special case: @Vibecraft sends to operator (shows only in All Sessions)
+    if (sessionName.toLowerCase() === 'vibecraft') {
+      const event: InterInstanceMessageEvent = {
+        id: randomUUID(),
+        timestamp: Date.now(),
+        type: 'inter_instance_message',
+        sessionId: sourceSession.claudeSessionId || sourceSession.id,
+        cwd: sourceSession.cwd || process.cwd(),
+        sourceSessionId: sourceSession.claudeSessionId || sourceSession.id,
+        sourceSessionName: sourceSession.name,
+        targetSessionId: 'vibecraft',
+        targetSessionName: 'Vibecraft',
+        message,
+        delivered: true,  // No tmux delivery needed - just UI
+      }
+      broadcast({ type: 'event', payload: event })
+      log(`Message from ${sourceSession.name} to Vibecraft (operator): ${message.slice(0, 50)}...`)
+      continue
+    }
+
+    const targetSession = findSessionByName(sessionName)
+
+    // Create the event
+    // Use claudeSessionId for source/target so FeedManager filter works correctly
+    // (filter uses claudeSessionId, not managed session id)
+    const event: InterInstanceMessageEvent = {
+      id: randomUUID(),
+      timestamp: Date.now(),
+      type: 'inter_instance_message',
+      sessionId: sourceSession.claudeSessionId || sourceSession.id,
+      cwd: sourceSession.cwd || process.cwd(),
+      sourceSessionId: sourceSession.claudeSessionId || sourceSession.id,
+      sourceSessionName: sourceSession.name,
+      targetSessionId: targetSession?.claudeSessionId || targetSession?.id || '',
+      targetSessionName: sessionName,
+      message,
+      delivered: false,
+    }
+
+    if (!targetSession) {
+      // Session not found
+      event.deliveryError = `Session "${sessionName}" not found`
+      log(`Message delivery failed: ${event.deliveryError}`)
+
+      // Notify source of failure
+      await sendSystemMessage(sourceSession,
+        `[System] Message to "${sessionName}" failed: session not found`)
+    } else if (targetSession.status === 'offline') {
+      // Session offline
+      event.deliveryError = `Session "${sessionName}" is offline`
+      log(`Message delivery failed: ${event.deliveryError}`)
+
+      // Notify source of failure
+      await sendSystemMessage(sourceSession,
+        `[System] Message to "${sessionName}" failed: session is offline`)
+    } else if (pendingPermissions.has(targetSession.id)) {
+      // Session has pending permission prompt - unsafe to send
+      event.deliveryError = `Session "${sessionName}" has a pending permission prompt`
+      log(`Message delivery blocked: ${event.deliveryError}`)
+
+      // Notify source of failure
+      await sendSystemMessage(sourceSession,
+        `[System] Message to "${sessionName}" blocked: permission prompt active. Try again later.`)
+    } else {
+      // Queue for batched delivery (event will be broadcast when queue flushes)
+      queueMessage(targetSession, sourceSession.name, message, event)
+      log(`Message queued from ${sourceSession.name} to ${targetSession.name}`)
+      continue  // Don't broadcast yet - will happen on flush
+    }
+
+    // Broadcast error events immediately
+    broadcast({ type: 'event', payload: event })
   }
 }
 
@@ -318,6 +741,137 @@ const projectsManager = new ProjectsManager()
 
 /** Active voice transcription sessions (WebSocket client → Deepgram connection) */
 const voiceSessions = new Map<WebSocket, LiveClient>()
+
+/** Message queue for batching inter-instance messages */
+interface QueuedMessage {
+  sourceName: string
+  message: string
+  event: InterInstanceMessageEvent
+}
+const messageQueue = new Map<string, QueuedMessage[]>()  // targetSessionId → messages
+const messageQueueTimers = new Map<string, NodeJS.Timeout>()  // targetSessionId → timer
+const MESSAGE_BATCH_DELAY = 1000  // ms to wait after last message before delivering batch
+const MESSAGE_BATCH_MAX = 10  // max messages before immediate flush (prevents inundation)
+
+/**
+ * Queue a message for delivery (batches messages to same recipient)
+ */
+function queueMessage(
+  targetSession: ManagedSession,
+  sourceName: string,
+  message: string,
+  event: InterInstanceMessageEvent
+): void {
+  const targetId = targetSession.id
+
+  // Add to queue
+  if (!messageQueue.has(targetId)) {
+    messageQueue.set(targetId, [])
+  }
+  messageQueue.get(targetId)!.push({ sourceName, message, event })
+
+  // If target is working, just stack messages - they'll deliver when idle
+  if (targetSession.status === 'working') {
+    // Clear any existing timer - we're in "wait for idle" mode
+    if (messageQueueTimers.has(targetId)) {
+      clearTimeout(messageQueueTimers.get(targetId)!)
+      messageQueueTimers.delete(targetId)
+    }
+    log(`Queued message for working session "${targetSession.name}" (${messageQueue.get(targetId)!.length} pending)`)
+    return
+  }
+
+  // Target is idle - use timer-based batching
+  // If max batch size reached, flush immediately
+  if (messageQueue.get(targetId)!.length >= MESSAGE_BATCH_MAX) {
+    if (messageQueueTimers.has(targetId)) {
+      clearTimeout(messageQueueTimers.get(targetId)!)
+      messageQueueTimers.delete(targetId)
+    }
+    flushMessageQueue(targetSession)
+    return
+  }
+
+  // Reset/start timer for idle target
+  if (messageQueueTimers.has(targetId)) {
+    clearTimeout(messageQueueTimers.get(targetId)!)
+  }
+
+  messageQueueTimers.set(targetId, setTimeout(() => {
+    flushMessageQueue(targetSession)
+  }, MESSAGE_BATCH_DELAY))
+}
+
+/**
+ * Flush queued messages for a session (deliver as batch)
+ * If target is working, defers delivery until session goes idle
+ * Respects MESSAGE_BATCH_MAX - remaining messages stay queued for next idle
+ */
+async function flushMessageQueue(targetSession: ManagedSession): Promise<void> {
+  const targetId = targetSession.id
+  const queued = messageQueue.get(targetId)
+
+  if (!queued || queued.length === 0) return
+
+  // If target is busy, don't flush - messages stay queued until idle
+  if (targetSession.status === 'working') {
+    log(`Deferring ${queued.length} message(s) to ${targetSession.name} - session is working`)
+    // Clear the timer but keep the queue - will flush when session goes idle
+    messageQueueTimers.delete(targetId)
+    return
+  }
+
+  // Take up to MESSAGE_BATCH_MAX messages, leave rest in queue
+  const toDeliver = queued.splice(0, MESSAGE_BATCH_MAX)
+  const remaining = queued.length
+
+  // Clear timer, update or remove queue
+  messageQueueTimers.delete(targetId)
+  if (remaining === 0) {
+    messageQueue.delete(targetId)
+  }
+  // If messages remain, they'll be flushed on next idle transition
+
+  // Format batch
+  const formattedMessages = toDeliver.map(q =>
+    formatInterInstanceMessage(q.sourceName, q.message)
+  ).join('\n\n')
+
+  try {
+    await sendToTmuxSafe(targetSession.tmuxSession, formattedMessages)
+
+    // Mark delivered events
+    for (const q of toDeliver) {
+      q.event.delivered = true
+      // Use claudeSessionId so FeedManager filter works correctly
+      q.event.targetSessionId = targetSession.claudeSessionId || targetId
+      broadcast({ type: 'event', payload: q.event })
+    }
+
+    const remainingMsg = remaining > 0 ? ` (${remaining} still queued)` : ''
+    log(`Batch delivered ${toDeliver.length} message(s) to ${targetSession.name}${remainingMsg}`)
+  } catch (error) {
+    const errorMsg = error instanceof Error ? error.message : String(error)
+
+    // Mark failed events
+    for (const q of toDeliver) {
+      q.event.deliveryError = errorMsg
+      broadcast({ type: 'event', payload: q.event })
+    }
+
+    log(`Batch delivery failed to ${targetSession.name}: ${errorMsg}`)
+  }
+}
+
+/**
+ * Called when a session transitions to idle - flush any pending messages
+ */
+function onSessionIdle(session: ManagedSession): void {
+  if (messageQueue.has(session.id) && messageQueue.get(session.id)!.length > 0) {
+    log(`Session "${session.name}" now idle - flushing ${messageQueue.get(session.id)!.length} queued message(s)`)
+    flushMessageQueue(session)
+  }
+}
 
 /** Deepgram API key (loaded on startup) */
 let deepgramApiKey: string | null = null
@@ -774,7 +1328,8 @@ function createSession(options: CreateSessionRequest = {}): Promise<ManagedSessi
   return new Promise((resolve, reject) => {
     const id = randomUUID()
     sessionCounter++
-    const name = options.name || `Claude ${sessionCounter}`
+    const requestedName = options.name || `Claude ${sessionCounter}`
+    const name = getUniqueName(requestedName)  // Ensure unique name
     const tmuxSession = `vibecraft-${shortId()}`
 
     // Validate cwd to prevent command injection
@@ -829,6 +1384,7 @@ function createSession(options: CreateSessionRequest = {}): Promise<ManagedSessi
         createdAt: Date.now(),
         lastActivity: Date.now(),
         cwd,
+        awaitingInduction: true,  // Will send instructions when first event received
       }
 
       managedSessions.set(id, session)
@@ -844,6 +1400,9 @@ function createSession(options: CreateSessionRequest = {}): Promise<ManagedSessi
       // Broadcast and persist
       broadcastSessions()
       saveSessions()
+
+      // Vibecraft instructions will be sent when first event is received from this session
+      // (see handleInductionCheck in event processing)
 
       resolve(session)
     })
@@ -889,6 +1448,7 @@ function updateSession(id: string, updates: UpdateSessionRequest): ManagedSessio
 
 /**
  * Delete/kill a session
+ * This properly kills both the tmux session AND the Claude process inside it
  */
 function deleteSession(id: string): Promise<boolean> {
   return new Promise((resolve) => {
@@ -898,34 +1458,67 @@ function deleteSession(id: string): Promise<boolean> {
       return
     }
 
-    // Kill the tmux session using execFile to prevent shell injection
+    // Capture session details before async operations
+    const tmuxSession = session.tmuxSession
+    const sessionName = session.name
+
+    // Validate tmux session name
     try {
-      validateTmuxSession(session.tmuxSession)
+      validateTmuxSession(tmuxSession)
     } catch {
-      log(`Invalid tmux session name: ${session.tmuxSession}`)
+      log(`Invalid tmux session name: ${tmuxSession}`)
       resolve(false)
       return
     }
 
-    execFile('tmux', ['kill-session', '-t', session.tmuxSession], EXEC_OPTIONS, (error) => {
-      if (error) {
-        log(`Warning: Failed to kill tmux session: ${error.message}`)
-      }
+    // Step 1: Get the PID of the process running in the tmux pane
+    // This is the Claude process we need to kill directly
+    execFile('tmux', ['list-panes', '-t', tmuxSession, '-F', '#{pane_pid}'], EXEC_OPTIONS, (pidError, pidStdout) => {
+      const panePid = pidStdout?.trim()
 
-      managedSessions.delete(id)
-      gitStatusManager.untrack(id)
-      // Clean up mapping
-      for (const [claudeId, managedId] of claudeToManagedMap) {
-        if (managedId === id) {
-          claudeToManagedMap.delete(claudeId)
+      if (panePid && /^\d+$/.test(panePid)) {
+        // Step 2: Kill the Claude process directly with SIGKILL
+        // This ensures the process dies even if it ignores SIGHUP
+        execFile('kill', ['-9', panePid], EXEC_OPTIONS, (killError) => {
+          if (killError) {
+            log(`Warning: Failed to kill process ${panePid}: ${killError.message}`)
+          } else {
+            log(`Killed Claude process ${panePid} for session ${sessionName}`)
+          }
+
+          // Step 3: Kill the tmux session (cleanup)
+          killTmuxAndCleanup()
+        })
+      } else {
+        // Couldn't get PID, just kill tmux session
+        if (pidError) {
+          log(`Warning: Could not get pane PID: ${pidError.message}`)
         }
+        killTmuxAndCleanup()
       }
-
-      log(`Deleted session: ${session.name} (${id.slice(0, 8)})`)
-      broadcastSessions()
-      saveSessions()
-      resolve(true)
     })
+
+    function killTmuxAndCleanup() {
+      execFile('tmux', ['kill-session', '-t', tmuxSession], EXEC_OPTIONS, (error) => {
+        if (error) {
+          log(`Warning: Failed to kill tmux session: ${error.message}`)
+        }
+
+        managedSessions.delete(id)
+        gitStatusManager.untrack(id)
+        // Clean up mapping
+        for (const [claudeId, managedId] of claudeToManagedMap) {
+          if (managedId === id) {
+            claudeToManagedMap.delete(claudeId)
+          }
+        }
+
+        log(`Deleted session: ${sessionName} (${id.slice(0, 8)})`)
+        broadcastSessions()
+        saveSessions()
+        resolve(true)
+      })
+    }
   })
 }
 
@@ -1001,6 +1594,8 @@ function checkWorkingTimeout(): void {
         session.status = 'idle'
         session.currentTool = undefined
         changed = true
+        // Flush any queued messages now that session is idle
+        onSessionIdle(session)
       }
     }
   }
@@ -1396,11 +1991,60 @@ function addEvent(event: ClaudeEvent) {
     if (managedSession.status !== prevStatus) {
       broadcastSessions()
       saveSessions()
+
+      // If session just went idle, flush any queued messages
+      if (managedSession.status === 'idle') {
+        onSessionIdle(managedSession)
+      }
+    }
+
+    // Check if this session is awaiting induction (first event received = Claude is running)
+    // Poll tmux pane for Claude's banner before sending instructions
+    if (managedSession.awaitingInduction) {
+      managedSession.awaitingInduction = false
+      saveSessions()
+      const sessionName = managedSession.name
+      const sessionRef = managedSession
+      log(`First event received from "${sessionName}" - waiting for Claude prompt`)
+      waitForClaudeReady(sessionRef).then(() => {
+        sendVibecraftInstructions(sessionRef).catch(err => {
+          log(`Failed to send Vibecraft instructions to ${sessionName}: ${err}`)
+        })
+      })
     }
   }
 
   // Broadcast to all clients
   broadcast({ type: 'event', payload: processed })
+
+  // Process @mentions for inter-instance messaging
+  // Only process if we have a linked managed session
+  if (managedSession) {
+    let textToCheck = ''
+
+    // Check stop events for response text
+    if (event.type === 'stop') {
+      const stopEvent = event as StopEvent
+      if (stopEvent.response) {
+        textToCheck = stopEvent.response
+      }
+    }
+
+    // Check pre_tool_use events for assistantText
+    if (event.type === 'pre_tool_use') {
+      const preEvent = event as PreToolUseEvent
+      if (preEvent.assistantText) {
+        textToCheck = preEvent.assistantText
+      }
+    }
+
+    // Process mentions asynchronously (don't block event processing)
+    if (textToCheck) {
+      processInterInstanceMessages(managedSession, textToCheck).catch(err => {
+        log(`Error processing inter-instance messages: ${err}`)
+      })
+    }
+  }
 }
 
 // ============================================================================
@@ -1812,6 +2456,161 @@ function handleHttpRequest(req: IncomingMessage, res: ServerResponse) {
   }
 
   // ============================================================================
+  // Vibecraft (Operator) Messaging API
+  // ============================================================================
+
+  // POST /vibecraft/message - Send message from operator (Vibecraft identity)
+  if (req.method === 'POST' && req.url === '/vibecraft/message') {
+    collectRequestBody(req).then(async body => {
+      try {
+        const { message } = JSON.parse(body) as { message: string }
+        if (!message) {
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, error: 'message is required' }))
+          return
+        }
+
+        // Check for @all @induct (special command to resend induction to all)
+        if (/^@all\s+@induct\s*$/i.test(message)) {
+          const onlineSessions = Array.from(managedSessions.values())
+            .filter(s => s.status !== 'offline')
+
+          if (onlineSessions.length === 0) {
+            res.writeHead(400, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ ok: false, error: 'No sessions online' }))
+            return
+          }
+
+          log(`Vibecraft resending induction to ${onlineSessions.length} sessions`)
+
+          for (const session of onlineSessions) {
+            await sendVibecraftInstructions(session)
+          }
+
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, induct: true, recipientCount: onlineSessions.length }))
+          return
+        }
+
+        // Check for @all broadcast (use /s flag so .+ matches newlines)
+        const allMatch = message.match(/^@all\s+(.+)$/is)
+        if (allMatch) {
+          const content = allMatch[1].trim()
+          const onlineSessions = Array.from(managedSessions.values())
+            .filter(s => s.status !== 'offline')
+
+          if (onlineSessions.length === 0) {
+            res.writeHead(400, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ ok: false, error: 'No sessions online' }))
+            return
+          }
+
+          log(`Vibecraft broadcast to ${onlineSessions.length} sessions: ${content.slice(0, 50)}...`)
+
+          for (const targetSession of onlineSessions) {
+            const event: InterInstanceMessageEvent = {
+              id: randomUUID(),
+              timestamp: Date.now(),
+              type: 'inter_instance_message',
+              sessionId: 'vibecraft',
+              cwd: process.cwd(),
+              sourceSessionId: 'vibecraft',
+              sourceSessionName: 'Vibecraft',
+              targetSessionId: targetSession.claudeSessionId || targetSession.id,
+              targetSessionName: targetSession.name,
+              message: content,
+              delivered: false,
+            }
+
+            try {
+              const formatted = formatInterInstanceMessage('Vibecraft', content)
+              await sendToTmuxSafe(targetSession.tmuxSession, formatted)
+              event.delivered = true
+              broadcast({ type: 'event', payload: event })
+            } catch (error) {
+              event.deliveryError = error instanceof Error ? error.message : String(error)
+              broadcast({ type: 'event', payload: event })
+            }
+          }
+
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, broadcast: true, recipientCount: onlineSessions.length }))
+          return
+        }
+
+        // Parse all @mentions (one per line, line-start only)
+        const mentions = parseMentions(message)
+        if (mentions.length > 0) {
+          const results: Array<{ target: string; delivered: boolean; error?: string }> = []
+
+          for (const mention of mentions) {
+            const targetSession = findSessionByName(mention.sessionName)
+
+            const event: InterInstanceMessageEvent = {
+              id: randomUUID(),
+              timestamp: Date.now(),
+              type: 'inter_instance_message',
+              sessionId: 'vibecraft',
+              cwd: process.cwd(),
+              sourceSessionId: 'vibecraft',
+              sourceSessionName: 'Vibecraft',
+              targetSessionId: targetSession?.claudeSessionId || targetSession?.id || '',
+              targetSessionName: mention.sessionName,
+              message: mention.message,
+              delivered: false,
+            }
+
+            if (!targetSession) {
+              event.deliveryError = `Session "${mention.sessionName}" not found`
+              broadcast({ type: 'event', payload: event })
+              results.push({ target: mention.sessionName, delivered: false, error: event.deliveryError })
+              continue
+            }
+
+            if (targetSession.status === 'offline') {
+              event.deliveryError = `Session "${mention.sessionName}" is offline`
+              broadcast({ type: 'event', payload: event })
+              results.push({ target: mention.sessionName, delivered: false, error: event.deliveryError })
+              continue
+            }
+
+            try {
+              const formatted = formatInterInstanceMessage('Vibecraft', mention.message)
+              await sendToTmuxSafe(targetSession.tmuxSession, formatted)
+              event.delivered = true
+              broadcast({ type: 'event', payload: event })
+              log(`Vibecraft message sent to ${targetSession.name}`)
+              results.push({ target: targetSession.name, delivered: true })
+            } catch (error) {
+              event.deliveryError = error instanceof Error ? error.message : String(error)
+              broadcast({ type: 'event', payload: event })
+              results.push({ target: targetSession.name, delivered: false, error: event.deliveryError })
+            }
+          }
+
+          const delivered = results.filter(r => r.delivered).length
+          const failed = results.filter(r => !r.delivered).length
+          res.writeHead(failed === results.length ? 400 : 200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: delivered > 0, delivered, failed, results }))
+          return
+        }
+
+        // Not a valid @mention format
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, error: 'Message must start with @all or @SessionName (one per line)' }))
+
+      } catch (e) {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, error: 'Invalid JSON' }))
+      }
+    }).catch(() => {
+      res.writeHead(413, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: 'Request body too large' }))
+    })
+    return
+  }
+
+  // ============================================================================
   // Projects API (known directories for autocomplete)
   // ============================================================================
 
@@ -2073,6 +2872,84 @@ function handleHttpRequest(req: IncomingMessage, res: ServerResponse) {
           saveSessions()
           res.writeHead(200, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify({ ok: true, session }))
+        } catch (e) {
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, error: 'Invalid JSON' }))
+        }
+      }).catch(() => {
+        res.writeHead(413, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Request body too large' }))
+      })
+      return
+    }
+
+    // POST /sessions/:id/message - Send inter-instance message from UI
+    if (req.method === 'POST' && action === 'message') {
+      const sourceSession = getSession(sessionId)
+      if (!sourceSession) {
+        res.writeHead(404, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, error: 'Source session not found' }))
+        return
+      }
+
+      collectRequestBody(req).then(async body => {
+        try {
+          const { targetSession: targetName, message } = JSON.parse(body) as { targetSession: string; message: string }
+          if (!targetName || !message) {
+            res.writeHead(400, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ ok: false, error: 'targetSession and message are required' }))
+            return
+          }
+
+          const targetSession = findSessionByName(targetName)
+
+          // Create the event
+          // Use claudeSessionId for source/target so FeedManager filter works correctly
+          const event: InterInstanceMessageEvent = {
+            id: randomUUID(),
+            timestamp: Date.now(),
+            type: 'inter_instance_message',
+            sessionId: sourceSession.claudeSessionId || sourceSession.id,
+            cwd: sourceSession.cwd || process.cwd(),
+            sourceSessionId: sourceSession.claudeSessionId || sourceSession.id,
+            sourceSessionName: sourceSession.name,
+            targetSessionId: targetSession?.claudeSessionId || targetSession?.id || '',
+            targetSessionName: targetName,
+            message,
+            delivered: false,
+          }
+
+          if (!targetSession) {
+            event.deliveryError = `Session "${targetName}" not found`
+            broadcast({ type: 'event', payload: event })
+            res.writeHead(404, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ ok: false, error: event.deliveryError }))
+            return
+          }
+
+          if (targetSession.status === 'offline') {
+            event.deliveryError = `Session "${targetName}" is offline`
+            broadcast({ type: 'event', payload: event })
+            res.writeHead(400, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ ok: false, error: event.deliveryError }))
+            return
+          }
+
+          try {
+            const formattedMessage = formatInterInstanceMessage(sourceSession.name, message)
+            await sendToTmuxSafe(targetSession.tmuxSession, formattedMessage)
+            event.delivered = true
+            event.targetSessionId = targetSession.id
+            broadcast({ type: 'event', payload: event })
+            log(`UI message sent from ${sourceSession.name} to ${targetSession.name}`)
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ ok: true }))
+          } catch (error) {
+            event.deliveryError = error instanceof Error ? error.message : String(error)
+            broadcast({ type: 'event', payload: event })
+            res.writeHead(500, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ ok: false, error: event.deliveryError }))
+          }
         } catch (e) {
           res.writeHead(400, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify({ ok: false, error: 'Invalid JSON' }))

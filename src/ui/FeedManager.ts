@@ -9,7 +9,7 @@
  */
 
 import { getToolIcon } from '../utils/ToolUtils'
-import type { ClaudeEvent, PreToolUseEvent, PostToolUseEvent } from '../../shared/types'
+import type { ClaudeEvent, PreToolUseEvent, PostToolUseEvent, InterInstanceMessageEvent } from '../../shared/types'
 
 export class FeedManager {
   private feedEl: HTMLElement | null = null
@@ -32,6 +32,9 @@ export class FeedManager {
   private lastAssistantTextTime = 0
   private readonly ASSISTANT_TEXT_DEDUP_WINDOW = 2000  // ms
 
+  // Session name resolver (claudeSessionId → name)
+  private sessionNameResolver: ((sessionId: string) => string | null) | null = null
+
   constructor() {
     this.feedEl = document.getElementById('activity-feed')
     this.scrollBtn = document.getElementById('feed-scroll-bottom')
@@ -42,6 +45,24 @@ export class FeedManager {
    */
   setCwd(cwd: string): void {
     this.cwd = cwd
+  }
+
+  /**
+   * Set the session name resolver (claudeSessionId → name)
+   */
+  setSessionNameResolver(resolver: (sessionId: string) => string | null): void {
+    this.sessionNameResolver = resolver
+  }
+
+  /**
+   * Get session name for display, or 'Claude' as fallback
+   */
+  private getSessionName(sessionId: string): string {
+    if (this.sessionNameResolver) {
+      const name = this.sessionNameResolver(sessionId)
+      if (name) return name
+    }
+    return 'Claude'
   }
 
   /**
@@ -83,7 +104,15 @@ export class FeedManager {
       const itemSession = itemEl.dataset.sessionId
 
       // Show all if no filter, or show matching session
-      const shouldShow = sessionId === null || itemSession === sessionId
+      let shouldShow = sessionId === null || itemSession === sessionId
+
+      // For inter-instance messages, also show if filter matches source or target
+      if (!shouldShow && itemEl.classList.contains('inter-instance-message')) {
+        const source = itemEl.dataset.sourceSessionId
+        const target = itemEl.dataset.targetSessionId
+        shouldShow = source === sessionId || target === sessionId
+      }
+
       itemEl.style.display = shouldShow ? '' : 'none'
     })
 
@@ -141,10 +170,11 @@ export class FeedManager {
       item.style.borderLeftStyle = 'solid'
     }
 
+    const sessionName = this.getSessionName(sessionId)
     item.innerHTML = `
       <div class="feed-item-header">
         <div class="feed-item-icon thinking-icon">🤔</div>
-        <div class="feed-item-title">Claude is thinking</div>
+        <div class="feed-item-title">${sessionName} is thinking</div>
         <div class="thinking-dots"><span>.</span><span>.</span><span>.</span></div>
       </div>
     `
@@ -394,15 +424,16 @@ export class FeedManager {
           }
         }
 
-        // If we have a response, show it as Claude's message
+        // If we have a response, show it as the zone's message
         if (response) {
           item.classList.add('assistant-response')
           const isLong = response.length > 2000
           const displayResponse = isLong ? response.slice(0, 2000) : response
+          const sessionName = this.getSessionName(event.sessionId)
           item.innerHTML = `
             <div class="feed-item-header">
               <div class="feed-item-icon">🤖</div>
-              <div class="feed-item-title">Claude</div>
+              <div class="feed-item-title">${sessionName}</div>
               <div class="feed-item-time">${new Date(event.timestamp).toLocaleTimeString()}</div>
             </div>
             <div class="feed-item-content assistant-text">${renderMarkdown(displayResponse)}${isLong ? '<span class="show-more">... [show more - Alt+E]</span>' : ''}</div>
@@ -433,6 +464,49 @@ export class FeedManager {
         break
       }
 
+      case 'inter_instance_message': {
+        const e = event as InterInstanceMessageEvent
+        item.classList.add('inter-instance-message')
+        // Store source and target for filtering
+        item.dataset.sourceSessionId = e.sourceSessionId
+        item.dataset.targetSessionId = e.targetSessionId
+
+        // Special styling for messages to/from Vibecraft (operator)
+        const isToVibecraft = e.targetSessionId === 'vibecraft'
+        const isFromVibecraft = e.sourceSessionId === 'vibecraft'
+        if (isToVibecraft) {
+          item.classList.add('message-to-operator')
+        } else if (isFromVibecraft) {
+          item.classList.add('message-from-operator')
+        }
+
+        if (e.delivered) {
+          // Successfully delivered message
+          const icon = isToVibecraft ? '🔔' : (isFromVibecraft ? '📢' : (e.sourceSessionId === event.sessionId ? '📤' : '📨'))
+          item.innerHTML = `
+            <div class="feed-item-header">
+              <div class="feed-item-icon">${icon}</div>
+              <div class="feed-item-title">${escapeHtml(e.sourceSessionName)} → ${escapeHtml(e.targetSessionName)}</div>
+              <div class="feed-item-time">${new Date(event.timestamp).toLocaleTimeString()}</div>
+            </div>
+            <div class="feed-item-content message-text">${escapeHtml(e.message)}</div>
+          `
+        } else {
+          // Failed delivery
+          item.classList.add('message-failed')
+          item.innerHTML = `
+            <div class="feed-item-header">
+              <div class="feed-item-icon">❌</div>
+              <div class="feed-item-title">${escapeHtml(e.sourceSessionName)} → ${escapeHtml(e.targetSessionName)}</div>
+              <div class="feed-item-time">${new Date(event.timestamp).toLocaleTimeString()}</div>
+            </div>
+            <div class="feed-item-content message-text">${escapeHtml(e.message)}</div>
+            <div class="feed-item-error">Failed: ${escapeHtml(e.deliveryError || 'Unknown error')}</div>
+          `
+        }
+        break
+      }
+
       default:
         return // Don't add unknown events to feed
     }
@@ -443,7 +517,15 @@ export class FeedManager {
     this.feedEl.appendChild(item)
 
     // Apply active filter - hide item if it doesn't match
-    if (this.activeFilter !== null && event.sessionId !== this.activeFilter) {
+    // For inter_instance_message, show if filter matches source OR target
+    let matchesFilter = this.activeFilter === null || event.sessionId === this.activeFilter
+    if (!matchesFilter && event.type === 'inter_instance_message') {
+      const msgEvent = event as InterInstanceMessageEvent
+      matchesFilter = msgEvent.sourceSessionId === this.activeFilter ||
+                      msgEvent.targetSessionId === this.activeFilter
+    }
+
+    if (!matchesFilter) {
       item.style.display = 'none'
     } else if (shouldScroll) {
       // Defer scroll to next frame so browser can calculate new scrollHeight

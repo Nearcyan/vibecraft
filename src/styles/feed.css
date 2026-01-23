@@ -327,6 +327,7 @@
 .feed-item-content.prompt-text {
   font-style: italic;
   color: rgba(255, 255, 255, 0.9);
+  white-space: pre-wrap;
 }
 
 /* Expandable details */
@@ -488,6 +489,85 @@
 
 #feed-empty p {
   font-size: 13px;
+}
+
+/* Inter-instance messaging */
+.feed-item.inter-instance-message {
+  background: linear-gradient(135deg, rgba(99, 102, 241, 0.1), rgba(168, 85, 247, 0.1));
+  border-color: rgba(168, 85, 247, 0.3);
+  border-left: 3px solid #a855f7;
+}
+
+.feed-item.inter-instance-message .feed-item-title {
+  color: #c4b5fd;
+  font-weight: 500;
+}
+
+.feed-item.inter-instance-message .message-text {
+  display: block;
+  color: rgba(255, 255, 255, 0.85);
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  line-height: 1.5;
+}
+
+.feed-item.inter-instance-message.message-failed {
+  background: linear-gradient(135deg, rgba(239, 68, 68, 0.1), rgba(168, 85, 247, 0.05));
+  border-color: rgba(239, 68, 68, 0.3);
+  border-left: 3px solid #ef4444;
+}
+
+.feed-item.inter-instance-message.message-failed .feed-item-title {
+  color: #fca5a5;
+}
+
+.feed-item.inter-instance-message .feed-item-error {
+  margin-top: 8px;
+  color: #f87171;
+  font-size: 12px;
+}
+
+/* Messages TO operator (@Vibecraft) - high contrast, pulsing */
+.feed-item.inter-instance-message.message-to-operator {
+  background: linear-gradient(135deg, rgba(251, 191, 36, 0.2), rgba(245, 158, 11, 0.15));
+  border-color: rgba(251, 191, 36, 0.5);
+  border-left: 4px solid #fbbf24;
+  box-shadow: 0 0 12px rgba(251, 191, 36, 0.2);
+  animation: operator-pulse 2s ease-in-out infinite;
+}
+
+.feed-item.inter-instance-message.message-to-operator .feed-item-title {
+  color: #fcd34d;
+  font-weight: 600;
+}
+
+.feed-item.inter-instance-message.message-to-operator .feed-item-icon {
+  background: rgba(251, 191, 36, 0.3);
+}
+
+@keyframes operator-pulse {
+  0%, 100% {
+    box-shadow: 0 0 8px rgba(251, 191, 36, 0.2);
+  }
+  50% {
+    box-shadow: 0 0 16px rgba(251, 191, 36, 0.4);
+  }
+}
+
+/* Messages FROM operator (Vibecraft → zone) */
+.feed-item.inter-instance-message.message-from-operator {
+  background: linear-gradient(135deg, rgba(34, 211, 238, 0.15), rgba(6, 182, 212, 0.1));
+  border-color: rgba(34, 211, 238, 0.4);
+  border-left: 4px solid #22d3ee;
+}
+
+.feed-item.inter-instance-message.message-from-operator .feed-item-title {
+  color: #67e8f9;
+  font-weight: 600;
+}
+
+.feed-item.inter-instance-message.message-from-operator .feed-item-icon {
+  background: rgba(34, 211, 238, 0.3);
 }
 
 /* Thinking indicator */

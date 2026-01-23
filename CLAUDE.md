@@ -386,6 +386,86 @@ CSS is imported in `main.ts` via `import './styles/index.css'` and bundled by Vi
 | `stop` | Claude stops responding | `reason` |
 | `user_prompt_submit` | User sends prompt | `prompt` |
 | `notification` | System notification | `message` |
+| `inter_instance_message` | Cross-instance message | `sourceSessionId`, `targetSessionId`, `message`, `delivered` |
+
+## Inter-Instance Messaging
+
+Claude instances can communicate with each other using @mention syntax. When a Claude writes `@SessionName message`, the message is delivered to the target session as a prompt with sender attribution.
+
+### Syntax
+
+```
+@SessionName message here      # Simple names (no spaces)
+@"Session Name" message here   # Quoted names (with spaces)
+@all message here              # Broadcast to all other sessions (use sparingly)
+@Vibecraft message here        # Send message to operator/human
+@who                           # List online sessions
+```
+
+**Note:** Use `@all` sparingly - it messages every online session simultaneously. Best reserved for critical announcements or coordinated operations.
+
+**Note:** `@Vibecraft` messages go to the human operator and appear only in the "All Sessions" feed. The operator can reply using `@SessionName` from the All Sessions view.
+
+### Message Format
+
+When delivered, messages appear in the target session as:
+```
+[Message from: SourceName]
+
+message content
+
+---
+Reply with: @SourceName your response
+```
+
+### Conversation Protocol
+
+Sessions receive these conventions at startup for reliable communication:
+
+| Protocol | Meaning |
+|----------|---------|
+| `ACK` | Message received |
+| `UNDERSTOOD` | Message received and comprehended |
+| `WILCO` | Will comply (understood + will act on it) |
+| `NEGATIVE` | Cannot comply / disagree |
+| `STANDBY` | Processing, will respond shortly |
+| `COMPLETE` | Task/request finished |
+
+**Example conversation:**
+```
+Frontend → Backend: @Backend Can you add validation to the /users endpoint?
+Backend → Frontend: @Frontend ACK. WILCO. Adding validation now.
+Backend → Frontend: @Frontend COMPLETE. Added email and password validation to POST /users.
+Frontend → Backend: @Frontend UNDERSTOOD. I'll update the form to match.
+```
+
+### UI Messaging
+
+Users can also send messages through the UI:
+1. Right-click a zone
+2. Select "Message"
+3. Enter message text
+4. Message is sent from the focused session to the clicked zone
+
+### Server API
+
+```
+POST /sessions/:id/message
+Body: { targetSession: string, message: string }
+```
+
+Sends a message from session `:id` to the session named `targetSession`.
+
+### Implementation Files
+
+| File | Purpose |
+|------|---------|
+| `shared/types.ts` | `InterInstanceMessageEvent` type |
+| `server/index.ts` | Mention parsing, routing, API endpoint |
+| `src/events/handlers/messageHandlers.ts` | Zone notifications, sounds |
+| `src/ui/FeedManager.ts` | Activity feed display |
+| `src/audio/SoundManager.ts` | `message_send`, `message_receive` sounds |
+| `src/styles/feed.css` | Message styling |
 
 ## Station Mapping
 
@@ -591,6 +671,7 @@ Client rebuilds its local `claudeToManagedLink` map from server data on every `s
 - **Station panels**: Toggle with P key to see recent tool history per workstation (last 3 items)
 - **Station glow pulse**: Brief ring highlight when tools use stations
 - **Zone Command modal**: Right-click zone → C for quick prompt input positioned near the 3D zone
+- **Inter-instance messaging**: @mention syntax for Claude-to-Claude communication with @who discovery and @all broadcast
 
 ## Sound System
 
@@ -639,7 +720,7 @@ soundManager.setEnabled(false)      // Mute all
 | `error` | post_tool_use (success=false) | Descending buzz (A2→F2) |
 | `walking` | Claude moves | Soft double footstep (D4, D4) |
 
-**Events (6):**
+**Events (8):**
 | Sound | Trigger | Description |
 |-------|---------|-------------|
 | `spawn` | Subagent created | Ethereal rise (C4→G5) |
@@ -648,6 +729,8 @@ soundManager.setEnabled(false)      // Mute all
 | `stop` | stop event | Completion chord (E4→G4→C5) |
 | `notification` | notification event | Double ping (A4, A4) |
 | `thinking` | Claude thinking state | Ambient two-tone (D4, F4) |
+| `message_send` | inter_instance_message (sent) | Ascending chime (E5→G5→C6) |
+| `message_receive` | inter_instance_message (received) | Soft double-tone (C5→E5) |
 
 **Special Commands (1):**
 | Sound | Trigger | Description |

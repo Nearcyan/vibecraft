@@ -21,6 +21,7 @@ export type HookEventType =
   | 'user_prompt_submit'
   | 'notification'
   | 'pre_compact'
+  | 'inter_instance_message'
 
 export type ToolName =
   | 'Read'
@@ -132,6 +133,28 @@ export interface PreCompactEvent extends BaseEvent {
 }
 
 // ============================================================================
+// Inter-Instance Messaging
+// ============================================================================
+
+export interface InterInstanceMessageEvent extends BaseEvent {
+  type: 'inter_instance_message'
+  /** Source session's managed ID */
+  sourceSessionId: string
+  /** Source session's display name */
+  sourceSessionName: string
+  /** Target session's managed ID */
+  targetSessionId: string
+  /** Target session's display name */
+  targetSessionName: string
+  /** The message content */
+  message: string
+  /** Whether the message was successfully delivered */
+  delivered: boolean
+  /** Error message if delivery failed */
+  deliveryError?: string
+}
+
+// ============================================================================
 // Union Type
 // ============================================================================
 
@@ -145,6 +168,7 @@ export type ClaudeEvent =
   | UserPromptSubmitEvent
   | NotificationEvent
   | PreCompactEvent
+  | InterInstanceMessageEvent
 
 // ============================================================================
 // WebSocket Messages
@@ -297,6 +321,8 @@ export interface ManagedSession {
     q: number
     r: number
   }
+  /** Whether this session is awaiting its Vibecraft induction message */
+  awaitingInduction?: boolean
 }
 
 /** Git repository status */

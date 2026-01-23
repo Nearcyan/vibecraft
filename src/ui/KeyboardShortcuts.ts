@@ -186,7 +186,8 @@ export function setupKeyboardShortcuts(ctx: KeyboardShortcutContext): void {
     if (!useShortcut && inInput) return
 
     // Session keybinds (1-6, QWERTY, ASDFGH, ZXCVBN)
-    if (sessionIndex >= 0) {
+    // Skip if modal is open to prevent capturing keys meant for input fields
+    if (sessionIndex >= 0 && !isModal) {
       e.preventDefault() // Prevent Alt+key from triggering browser menus
       const index = sessionIndex
       const managedSessions = ctx.getManagedSessions()

@@ -39,7 +39,7 @@ import {
   hideQuestionModal,
   type QuestionData,
 } from './ui/QuestionModal'
-import { toast } from './ui/Toast'
+import { toast, showToast } from './ui/Toast'
 import {
   setupZoneInfoModal,
   showZoneInfoModal,
@@ -127,6 +127,7 @@ interface AppState {
   soundEnabled: boolean  // Whether to play sounds
   hasAutoOverviewed: boolean  // Whether we've done initial auto-overview for 2+ sessions
   userChangedCamera: boolean  // Whether user has manually changed camera (to avoid overriding)
+  hasInitializedSelection: boolean  // Whether we've done initial session selection
   voice: VoiceState | null  // Voice input state and controls
   lastPrompts: Map<string, string>  // Last prompt sent per Claude session ID
   promptHistory: string[]  // History of sent prompts for up/down navigation
@@ -149,6 +150,7 @@ const state: AppState = {
   soundEnabled: true,
   hasAutoOverviewed: false,
   userChangedCamera: false,
+  hasInitializedSelection: false,
   voice: null,  // Initialized in setupVoiceInput()
   lastPrompts: new Map(),
   promptHistory: [],
@@ -324,11 +326,11 @@ function selectManagedSession(sessionId: string | null): void {
   renderManagedSessions()
   // Sound is played in focusSession() when the zone is focused
 
-  // Persist selection to localStorage
+  // Persist selection to localStorage ('all' means All Sessions view)
   if (sessionId) {
     localStorage.setItem('vibecraft-selected-session', sessionId)
   } else {
-    localStorage.removeItem('vibecraft-selected-session')
+    localStorage.setItem('vibecraft-selected-session', 'all')
   }
 
   // Update feed filter to show only this session's events (or all if null)
@@ -602,11 +604,13 @@ function setupManagedSessions(): void {
           const basename = cwd.replace(/\/+$/, '').split('/').pop() || ''
           if (basename) {
             // Check for duplicate names and add suffix if needed
-            let name = basename
+            // Strip existing suffix like "-2" if present, then find next available
+            const stripped = basename.replace(/-\d+$/, '')
+            let name = stripped
             let suffix = 1
             while (state.managedSessions.some(s => s.name === name)) {
               suffix++
-              name = `${basename} ${suffix}`
+              name = `${stripped}-${suffix}`
             }
             nameInput.value = name
             nameInput.dataset.autoFilled = 'true'
@@ -740,6 +744,8 @@ function handleContextMenuAction(action: string, context: ContextMenuContext): v
     openNewSessionModal({ x: context.worldPosition.x, z: context.worldPosition.z })
   } else if (action === 'command' && context.zoneId) {
     showZoneCommand(context.zoneId)
+  } else if (action === 'message' && context.zoneId) {
+    showSendMessageModal(context.zoneId)
   } else if (action === 'info' && context.zoneId) {
     showZoneInfo(context.zoneId)
   } else if (action === 'delete' && context.zoneId) {
@@ -803,6 +809,70 @@ function showZoneCommand(sessionId: string): void {
       return sendPromptToManagedSession(prompt, id)
     },
   })
+}
+
+/**
+ * Show modal for sending an inter-instance message to a session
+ */
+async function showSendMessageModal(sessionId: string): Promise<void> {
+  // Find the managed session
+  const managed = state.managedSessions.find(s => s.claudeSessionId === sessionId)
+  if (!managed) {
+    console.warn('No managed session found for zone:', sessionId)
+    return
+  }
+
+  // Get the target session name
+  const targetName = managed.name
+
+  // Ask which session to send FROM
+  // For now, use the focused session or first available session
+  let sourceSession: typeof state.managedSessions[0] | undefined
+  if (state.focusedSessionId) {
+    sourceSession = state.managedSessions.find(s => s.claudeSessionId === state.focusedSessionId)
+  }
+  // If no focused session, use the first non-target session that's online
+  if (!sourceSession) {
+    sourceSession = state.managedSessions.find(s =>
+      s.id !== managed.id && s.status !== 'offline'
+    )
+  }
+
+  if (!sourceSession) {
+    showToast('No source session available to send from', { type: 'warning' })
+    return
+  }
+
+  // Show text input modal
+  const message = await showTextLabelModal({
+    title: `Send Message to ${targetName}`,
+    placeholder: `Type your message here...\nThis will be sent from ${sourceSession.name}`,
+    maxLength: 2000,
+  })
+
+  if (!message?.trim()) return
+
+  // Send the message via API
+  try {
+    const response = await fetch(`${API_URL}/sessions/${sourceSession.id}/message`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetSession: targetName,
+        message: message.trim(),
+      }),
+    })
+
+    const result = await response.json()
+    if (!result.ok) {
+      showToast(`Failed to send message: ${result.error}`, { type: 'error' })
+    } else {
+      showToast(`Message sent to ${targetName}`, { type: 'success' })
+    }
+  } catch (e) {
+    console.error('Failed to send message:', e)
+    showToast('Failed to send message', { type: 'error' })
+  }
 }
 
 /**
@@ -1189,12 +1259,13 @@ function setupClickToPrompt(): void {
       const managed = state.managedSessions.find(s => s.claudeSessionId === sessionId)
       const zoneName = managed?.name || sessionId.slice(0, 8)
 
-      // Show context menu with command, info, and delete options
+      // Show context menu with command, message, info, and delete options
       contextMenu?.show(
         event.clientX,
         event.clientY,
         [
           { key: 'C', label: `Command`, action: 'command' },
+          { key: 'M', label: `Message`, action: 'message' },
           { key: 'I', label: `Info`, action: 'info' },
           { key: 'D', label: `Dismiss "${zoneName}"`, action: 'delete', danger: true },
         ],
@@ -2112,41 +2183,48 @@ function setupPromptForm() {
           status.textContent = data.error || 'Failed to send'
           status.className = 'error'
         }
-      } else {
-        // Legacy: send to default tmux session
-        const response = await fetch(PROMPT_URL, {
+      } else if (prompt.trim().startsWith('@')) {
+        // "All Sessions" view with @mention - route via Vibecraft identity
+        const response = await fetch(`${API_URL}/vibecraft/message`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prompt, send }),
+          body: JSON.stringify({ message: prompt.trim() }),
         })
-        data = await response.json()
+        const vibecraftData = await response.json() as {
+          ok: boolean
+          error?: string
+          broadcast?: boolean
+          recipientCount?: number
+          targetName?: string
+        }
+        data = vibecraftData
 
-        if (data.ok) {
-          // Add to history and reset navigation
+        if (vibecraftData.ok) {
           state.promptHistory.push(prompt)
           state.historyIndex = -1
           state.historyDraft = ''
           input.value = ''
-          input.style.height = 'auto' // Reset height after submit
+          input.style.height = 'auto'
           state.feedManager?.scrollToBottom()
           if (status) {
-            if (data.sent) {
-              status.textContent = 'Sent to Claude!'
-            } else if (data.tmuxError) {
-              status.textContent = `Saved (tmux error: ${data.tmuxError})`
-              status.className = 'error'
-              return
-            } else {
-              status.textContent = `Saved to ${data.saved}`
-            }
+            status.textContent = vibecraftData.broadcast
+              ? `Broadcast to ${vibecraftData.recipientCount} session(s)`
+              : `Sent to ${vibecraftData.targetName || 'session'}`
             status.className = 'success'
           }
         } else {
           if (status) {
-            status.textContent = data.error || 'Failed to send'
+            status.textContent = vibecraftData.error || 'Failed to send'
             status.className = 'error'
           }
         }
+      } else {
+        // No session selected and not an @mention - show error
+        if (status) {
+          status.textContent = 'Select a session or use @mention'
+          status.className = 'error'
+        }
+        data = { ok: false, error: 'No session selected' }
       }
     } catch (error) {
       if (status) {
@@ -2629,6 +2707,10 @@ function init() {
   // Initialize feed manager
   state.feedManager = new FeedManager()
   state.feedManager.setupScrollButton()
+  state.feedManager.setSessionNameResolver((sessionId) => {
+    const session = state.managedSessions.find(s => s.claudeSessionId === sessionId)
+    return session?.name || null
+  })
 
   // Register EventBus handlers (decoupled event handling)
   registerAllHandlers()
@@ -2820,7 +2902,8 @@ function init() {
       const newlyIdle = state.attentionSystem.processStatusChanges(sessions)
 
       // Auto-focus first newly idle session if user hasn't overridden camera
-      if (newlyIdle.length > 0 && !state.userChangedCamera) {
+      // BUT: Don't auto-focus if user is in "All Sessions" view (they want the overview)
+      if (newlyIdle.length > 0 && !state.userChangedCamera && state.selectedManagedSession !== null) {
         const workingSessions = sessions.filter(s => s.status === 'working')
         if (workingSessions.length === 0) {
           const session = newlyIdle[0]
@@ -2847,16 +2930,25 @@ function init() {
       }
     }
 
-    // Restore or auto-select session
-    if (!state.selectedManagedSession && sessions.length > 0) {
-      // Try to restore from localStorage
+    // Restore or auto-select session (only once on initial load)
+    if (!state.hasInitializedSelection && sessions.length > 0) {
+      state.hasInitializedSelection = true
       const savedSessionId = localStorage.getItem('vibecraft-selected-session')
-      const savedSession = savedSessionId ? sessions.find(s => s.id === savedSessionId) : null
 
-      if (savedSession) {
-        selectManagedSession(savedSession.id)
+      // 'all' means user explicitly chose All Sessions view - respect that
+      if (savedSessionId === 'all') {
+        selectManagedSession(null)  // Explicitly set All Sessions view
+      } else if (savedSessionId) {
+        // Restore specific session
+        const savedSession = sessions.find(s => s.id === savedSessionId)
+        if (savedSession) {
+          selectManagedSession(savedSession.id)
+        } else {
+          // Saved session no longer exists - fall back to first
+          selectManagedSession(sessions[0].id)
+        }
       } else {
-        // Fall back to first session
+        // No saved preference - select first session
         selectManagedSession(sessions[0].id)
       }
     }
