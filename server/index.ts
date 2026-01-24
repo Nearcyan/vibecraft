@@ -2986,7 +2986,7 @@ function handleHttpRequest(req: IncomingMessage, res: ServerResponse) {
         }
 
         const tile: TextTile = {
-          id: crypto.randomUUID(),
+          id: randomUUID(),
           text: data.text,
           position: data.position,
           color: data.color,

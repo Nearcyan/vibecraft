@@ -982,6 +982,10 @@ function setupClickToPrompt(): void {
   let isDrawModeDragging = false
   const paintedThisDrag = new Set<string>()  // Track hexes painted during current drag
 
+  // Zone drag state
+  let zoneDragPending: { sessionId: string; timeoutId: ReturnType<typeof setTimeout> } | null = null
+  const ZONE_DRAG_THRESHOLD = 50  // ms - hold time before drag starts
+
   // Debounced save for hex art persistence (includes zone elevations)
   let hexArtSaveTimer: ReturnType<typeof setTimeout> | null = null
   const saveHexArt = () => {
@@ -1073,6 +1077,25 @@ function setupClickToPrompt(): void {
           state.scene!.spawnClickPulse(point.x, point.z, 0x4ac8e8, pulseY)
         }
       }
+      return
+    }
+
+    // Start tracking potential zone drag (left click on zone)
+    if (event.button === 0 && !drawMode.isEnabled()) {
+      raycastFromMouse(event)
+      const clickedZone = findClickedZone()
+      if (clickedZone) {
+        // Use timeout to start drag after threshold - doesn't depend on mousemove
+        const timeoutId = setTimeout(() => {
+          if (zoneDragPending && state.scene && !state.scene.isDraggingZone()) {
+            state.scene.startZoneDrag(clickedZone)
+            if (state.soundEnabled) {
+              soundManager.play('click')
+            }
+          }
+        }, ZONE_DRAG_THRESHOLD)
+        zoneDragPending = { sessionId: clickedZone, timeoutId }
+      }
     }
   })
 
@@ -1082,28 +1105,52 @@ function setupClickToPrompt(): void {
       isDrawModeDragging = false
       paintedThisDrag.clear()
     }
+    // Cancel zone drag if released outside canvas
+    if (state.scene?.isDraggingZone()) {
+      state.scene.completeZoneDrag(false)
+    }
+    if (zoneDragPending) {
+      clearTimeout(zoneDragPending.timeoutId)
+      zoneDragPending = null
+    }
   })
 
   // Draw mode drag painting on mousemove
   state.scene.renderer.domElement.addEventListener('mousemove', (event) => {
-    if (!state.scene || !isDrawModeDragging || !drawMode.isEnabled()) return
+    if (!state.scene) return
 
-    raycastFromMouse(event)
-    if (state.scene.worldFloor) {
-      // Check both floor and painted hexes (for painting on top of existing)
-      const floorIntersects = raycaster.intersectObject(state.scene.worldFloor)
-      const paintedHexMeshes = state.scene.getPaintedHexMeshes()
-      const paintedIntersects = paintedHexMeshes.length > 0
-        ? raycaster.intersectObjects(paintedHexMeshes)
-        : []
+    // Draw mode painting
+    if (isDrawModeDragging && drawMode.isEnabled()) {
+      raycastFromMouse(event)
+      if (state.scene.worldFloor) {
+        // Check both floor and painted hexes (for painting on top of existing)
+        const floorIntersects = raycaster.intersectObject(state.scene.worldFloor)
+        const paintedHexMeshes = state.scene.getPaintedHexMeshes()
+        const paintedIntersects = paintedHexMeshes.length > 0
+          ? raycaster.intersectObjects(paintedHexMeshes)
+          : []
 
-      const allIntersects = [...floorIntersects, ...paintedIntersects]
-        .sort((a, b) => a.distance - b.distance)
+        const allIntersects = [...floorIntersects, ...paintedIntersects]
+          .sort((a, b) => a.distance - b.distance)
 
-      if (allIntersects.length > 0) {
-        const point = allIntersects[0].point
-        const hex = state.scene.hexGrid.cartesianToHex(point.x, point.z)
-        paintWithBrush(hex, true)
+        if (allIntersects.length > 0) {
+          const point = allIntersects[0].point
+          const hex = state.scene.hexGrid.cartesianToHex(point.x, point.z)
+          paintWithBrush(hex, true)
+        }
+      }
+      return
+    }
+
+    // Update active zone drag
+    if (state.scene.isDraggingZone()) {
+      raycastFromMouse(event)
+      if (state.scene.worldFloor) {
+        const floorIntersects = raycaster.intersectObject(state.scene.worldFloor)
+        if (floorIntersects.length > 0) {
+          const point = floorIntersects[0].point
+          state.scene.updateZoneDrag(point.x, point.z)
+        }
       }
     }
   })
@@ -1117,6 +1164,47 @@ function setupClickToPrompt(): void {
     }
 
     if (!state.scene || !mouseDownPos) return
+
+    // Handle zone drag completion
+    if (state.scene.isDraggingZone()) {
+      raycastFromMouse(event)
+      let targetHex: { q: number; r: number } | undefined
+      if (state.scene.worldFloor) {
+        const floorIntersects = raycaster.intersectObject(state.scene.worldFloor)
+        if (floorIntersects.length > 0) {
+          const point = floorIntersects[0].point
+          targetHex = state.scene.hexGrid.cartesianToHex(point.x, point.z)
+        }
+      }
+
+      const dragZoneId = state.scene.getDragZoneId()
+      const newHex = state.scene.completeZoneDrag(!!targetHex, targetHex)
+
+      if (newHex && dragZoneId) {
+        // Save new position to server
+        const managed = state.managedSessions.find(s => s.claudeSessionId === dragZoneId)
+        if (managed) {
+          saveZonePosition(managed.id, newHex)
+          console.log(`Saved zone position for "${managed.name}" at`, newHex)
+        }
+        if (state.soundEnabled) {
+          soundManager.play('success', { zoneId: dragZoneId })
+        }
+      }
+
+      if (zoneDragPending) {
+        clearTimeout(zoneDragPending.timeoutId)
+        zoneDragPending = null
+      }
+      mouseDownPos = null
+      return
+    }
+
+    // Clear zone drag pending
+    if (zoneDragPending) {
+      clearTimeout(zoneDragPending.timeoutId)
+      zoneDragPending = null
+    }
 
     // Check if this was a drag (mouse moved too much)
     const dx = event.clientX - mouseDownPos.x
@@ -2649,6 +2737,16 @@ function init() {
   // Create scene (zones and Claudes created dynamically per session)
   state.scene = new WorkshopScene(container)
 
+  // Expose for debugging (access via console: vibecraft.scene, vibecraft.renderer)
+  ;(window as unknown as Record<string, unknown>).vibecraft = {
+    scene: state.scene,
+    get renderer() { return state.scene?.getRenderer() },
+    get info() {
+      const r = state.scene?.getRenderer()
+      return r ? { geometries: r.info.memory.geometries, textures: r.info.memory.textures, calls: r.info.render.calls, triangles: r.info.render.triangles, points: r.info.render.points } : null
+    }
+  }
+
   // Set up spatial audio resolvers
   soundManager.setZonePositionResolver((zoneId: string) => {
     return state.scene?.getZoneWorldPosition(zoneId) ?? null
@@ -2781,83 +2879,127 @@ function init() {
     // Reconcile local link map with server's authoritative data
     // Server is the source of truth for session linking
     claudeToManagedLink.clear()
+
+    // ========================================================================
+    // Two-Phase Zone Creation
+    // ========================================================================
+    // Problem: Without pre-populating occupancy, sessions processed in arbitrary
+    // order can steal each other's saved positions. If Session B (saved at center)
+    // is processed before Session A (also saved at center), Session A gets bumped.
+    //
+    // Solution:
+    // Phase 1: Pre-populate hex grid with ALL saved positions (reserve cells)
+    // Phase 2: Create zones - saved positions use exactHexCoord, others use spiral
+
+    if (state.scene) {
+      // Phase 1: Reserve all saved positions BEFORE creating any zones
+      const sessionsToCreate: Array<{
+        session: ManagedSession;
+        exactHexCoord?: { q: number; r: number };
+        hintPosition?: { x: number; z: number };
+      }> = []
+
+      for (const session of sessions) {
+        if (!session.claudeSessionId) continue
+        if (state.scene.zones.has(session.claudeSessionId)) continue // Already exists
+
+        if (session.zonePosition) {
+          // Pre-populate occupancy for saved position
+          if (!state.scene.hexGrid.isOccupied(session.zonePosition)) {
+            state.scene.hexGrid.occupy(session.zonePosition, session.claudeSessionId)
+          }
+          sessionsToCreate.push({
+            session,
+            exactHexCoord: session.zonePosition,
+          })
+        } else {
+          // No saved position - will use hint or spiral
+          const pendingHint = pendingZoneHints.get(session.name)
+          if (pendingHint) {
+            pendingZoneHints.delete(session.name)
+          }
+          sessionsToCreate.push({
+            session,
+            hintPosition: pendingHint,
+          })
+        }
+      }
+
+      // Reconstruct spiral index to continue from highest occupied position
+      if (sessionsToCreate.length > 0) {
+        state.scene.hexGrid.reconstructSpiralIndex()
+      }
+
+      // Phase 2: Create zones with correct positioning
+      for (const { session, exactHexCoord, hintPosition } of sessionsToCreate) {
+        const zone = state.scene.createZone(session.claudeSessionId!, {
+          exactHexCoord,
+          hintPosition,
+        })
+
+        if (exactHexCoord) {
+          console.log(`Restored zone for "${session.name}" at saved position`, exactHexCoord)
+        } else {
+          console.log(`Created zone for session "${session.name}" (no saved position)`)
+        }
+
+        // Play zone creation sound
+        if (state.soundEnabled) {
+          soundManager.play('zone_create', { zoneId: session.claudeSessionId })
+        }
+
+        // Clean up pending zone now that real zone exists
+        const pendingZoneId = pendingZonesToCleanup.get(session.name)
+        if (pendingZoneId) {
+          state.scene.removePendingZone(pendingZoneId)
+          pendingZonesToCleanup.delete(session.name)
+          // Clear the timeout since zone was created successfully
+          const timeoutId = pendingZoneTimeouts.get(pendingZoneId)
+          if (timeoutId) {
+            clearTimeout(timeoutId)
+            pendingZoneTimeouts.delete(pendingZoneId)
+          }
+        }
+
+        // Create Claude entity for this zone
+        const claude = new Claude(state.scene, {
+          color: zone.color,
+          startStation: 'center',
+        })
+        const centerStation = zone.stations.get('center')
+        if (centerStation) {
+          claude.mesh.position.copy(centerStation.position)
+        }
+
+        const subagents = new SubagentManager(state.scene)
+
+        const sessionState: SessionState = {
+          claude,
+          subagents,
+          zone,
+          color: zone.color,
+          stats: {
+            toolsUsed: 0,
+            filesTouched: new Set(),
+            activeSubagents: 0,
+          },
+        }
+        state.sessions.set(session.claudeSessionId!, sessionState)
+
+        // Update zone label with session name
+        const keybindIndex = sessions.indexOf(session)
+        const keybind = keybindIndex >= 0 ? getSessionKeybind(keybindIndex) : undefined
+        state.scene.updateZoneLabel(session.claudeSessionId!, session.name, keybind)
+      }
+    }
+
+    // Reconcile link map for ALL sessions (including existing zones)
     for (const session of sessions) {
       if (session.claudeSessionId) {
         claudeToManagedLink.set(session.claudeSessionId, session.id)
 
-        // Proactively create zone if it doesn't exist yet
-        // This handles sessions that have no recent events in history
-        if (state.scene && !state.scene.zones.has(session.claudeSessionId)) {
-          // Use saved position if available, then check pendingZoneHints from click
-          let hintPosition: { x: number; z: number } | undefined
-          if (session.zonePosition) {
-            const cartesian = state.scene.hexGrid.axialToCartesian(session.zonePosition)
-            hintPosition = { x: cartesian.x, z: cartesian.z }
-            console.log(`Restoring zone for "${session.name}" at saved position`, session.zonePosition)
-          } else {
-            // Check pendingZoneHints for click position
-            const pendingHint = pendingZoneHints.get(session.name)
-            if (pendingHint) {
-              hintPosition = pendingHint
-              pendingZoneHints.delete(session.name)
-            } else {
-              console.log(`Creating zone for session "${session.name}" (no recent events in history)`)
-            }
-          }
-          const zone = state.scene.createZone(session.claudeSessionId, { hintPosition })
-
-          // Play zone creation sound
-          if (state.soundEnabled) {
-            soundManager.play('zone_create', { zoneId: session.claudeSessionId })
-          }
-
-          // Clean up pending zone now that real zone exists
-          const pendingZoneId = pendingZonesToCleanup.get(session.name)
-          if (pendingZoneId) {
-            state.scene.removePendingZone(pendingZoneId)
-            pendingZonesToCleanup.delete(session.name)
-            // Clear the timeout since zone was created successfully
-            const timeoutId = pendingZoneTimeouts.get(pendingZoneId)
-            if (timeoutId) {
-              clearTimeout(timeoutId)
-              pendingZoneTimeouts.delete(pendingZoneId)
-            }
-          }
-
-          // Create Claude entity for this zone
-          const claude = new Claude(state.scene, {
-            color: zone.color,
-            startStation: 'center',
-          })
-          const centerStation = zone.stations.get('center')
-          if (centerStation) {
-            claude.mesh.position.copy(centerStation.position)
-          }
-
-          const subagents = new SubagentManager(state.scene)
-
-          const sessionState: SessionState = {
-            claude,
-            subagents,
-            zone,
-            color: zone.color,
-            stats: {
-              toolsUsed: 0,
-              filesTouched: new Set(),
-              activeSubagents: 0,
-            },
-          }
-          state.sessions.set(session.claudeSessionId, sessionState)
-
-          // Update zone label with session name
-          const keybindIndex = sessions.indexOf(session)
-          const keybind = keybindIndex >= 0 ? getSessionKeybind(keybindIndex) : undefined
-          state.scene.updateZoneLabel(session.claudeSessionId, session.name, keybind)
-        }
-
         // Update zone floor status based on session status
         if (state.scene) {
-          // Map managed session status to zone status
           const zoneStatus = session.status === 'working' ? 'working'
             : session.status === 'waiting' ? 'waiting'
             : session.status === 'offline' ? 'offline'

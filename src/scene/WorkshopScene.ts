@@ -214,6 +214,16 @@ export class WorkshopScene {
   private hoverMouse = new THREE.Vector2()
   private lastHoveredHex: { q: number; r: number } | null = null
 
+  // Zone drag-drop state
+  private dragState: {
+    active: boolean
+    zoneId: string | null
+    originalHex: { q: number; r: number } | null
+    ghostMesh: THREE.Group | null
+    highlightMesh: THREE.Mesh | null
+    originalEmissive: THREE.Color | null  // Store original floor emissive to restore
+  } = { active: false, zoneId: null, originalHex: null, ghostMesh: null, highlightMesh: null, originalEmissive: null }
+
   // === HOVER SOUND TUNING ===
   // Set to false to disable hover sounds entirely
   private readonly HOVER_SOUND_ENABLED = true
@@ -223,7 +233,10 @@ export class WorkshopScene {
   private readonly HOVER_SOUND_MAX_RADIUS = 8
 
   // World grid size (number of hex rings from center)
-  private gridRange = 20
+  // Dynamic: expands based on zone positions, minimum of 7 rings
+  private gridRange = 7
+  private readonly MIN_GRID_RANGE = 7  // Minimum rings to show
+  private readonly GRID_PADDING = 3    // Extra rings beyond furthest zone
 
   constructor(container: HTMLElement) {
     this.container = container
@@ -486,9 +499,15 @@ export class WorkshopScene {
   /**
    * Create a new zone for a session
    * @param sessionId - Unique session identifier
-   * @param options - Optional color and hint position for direction-aware placement
+   * @param options - Optional color, hint position, or exact hex coordinate
+   *   - exactHexCoord: Use this exact hex (skip findNearestFree), for restoring saved positions
+   *   - hintPosition: Cartesian hint for direction-aware placement
    */
-  createZone(sessionId: string, options?: { color?: number; hintPosition?: { x: number; z: number } }): Zone {
+  createZone(sessionId: string, options?: {
+    color?: number;
+    hintPosition?: { x: number; z: number };
+    exactHexCoord?: { q: number; r: number };
+  }): Zone {
     // Check if zone already exists
     const existing = this.zones.get(sessionId)
     if (existing) return existing
@@ -508,13 +527,20 @@ export class WorkshopScene {
       }
     }
 
-    // Determine hex position using direction-aware placement or spiral fallback
-    const hexCoord = options?.hintPosition
-      ? this.hexGrid.findNearestFreeFromCartesian(options.hintPosition.x, options.hintPosition.z)
-      : this.hexGrid.getNextInSpiral()
+    // Determine hex position:
+    // 1. exactHexCoord: Use directly (for restoring saved positions)
+    // 2. hintPosition: Find nearest free from cartesian
+    // 3. fallback: Next in spiral
+    const hexCoord = options?.exactHexCoord
+      ? options.exactHexCoord
+      : options?.hintPosition
+        ? this.hexGrid.findNearestFreeFromCartesian(options.hintPosition.x, options.hintPosition.z)
+        : this.hexGrid.getNextInSpiral()
 
-    // Mark hex as occupied
-    this.hexGrid.occupy(hexCoord, sessionId)
+    // Mark hex as occupied (only if not already occupied by this session)
+    if (!this.hexGrid.isOccupied(hexCoord) || this.hexGrid.getOccupant(hexCoord) !== sessionId) {
+      this.hexGrid.occupy(hexCoord, sessionId)
+    }
 
     // Clear any painted hex at this position (zones take precedence)
     this.clearPaintedHex(hexCoord)
@@ -628,6 +654,10 @@ export class WorkshopScene {
     }
 
     console.log(`Created zone for session ${sessionId.slice(0, 8)} at position`, position)
+
+    // Expand grid if this zone is near the edge
+    this.updateGridRangeForZones()
+
     return zone
   }
 
@@ -744,9 +774,293 @@ export class WorkshopScene {
     this.zones.delete(sessionId)
     console.log(`Deleted zone for session ${sessionId.slice(0, 8)}`)
 
+    // Contract grid if this was the furthest zone
+    this.updateGridRangeForZones()
+
     // If we deleted the focused zone, unfocus
     if (this.focusedZoneId === sessionId) {
       this.focusedZoneId = null
+    }
+  }
+
+  // ============================================================================
+  // Zone Drag-Drop
+  // ============================================================================
+
+  /**
+   * Check if a zone drag is currently in progress
+   */
+  isDraggingZone(): boolean {
+    return this.dragState.active
+  }
+
+  /**
+   * Get the ID of the zone being dragged
+   */
+  getDragZoneId(): string | null {
+    return this.dragState.zoneId
+  }
+
+  /**
+   * Start dragging a zone
+   */
+  startZoneDrag(sessionId: string): void {
+    const zone = this.zones.get(sessionId)
+    if (!zone) return
+
+    // Store original floor emissive for restoration
+    const floorMat = zone.floor.material as THREE.MeshStandardMaterial
+    const originalEmissive = floorMat.emissive.clone()
+
+    this.dragState = {
+      active: true,
+      zoneId: sessionId,
+      originalHex: this.hexGrid.getSessionHex(sessionId) ?? null,
+      ghostMesh: this.createGhostZone(zone.color),
+      highlightMesh: null,
+      originalEmissive,
+    }
+
+    // Disable camera controls while dragging
+    this.controls.enabled = false
+
+    // Position ghost at zone's current position
+    this.dragState.ghostMesh!.position.copy(zone.position)
+    this.dragState.ghostMesh!.position.y = 0.1 // Slightly above ground
+    this.scene.add(this.dragState.ghostMesh!)
+
+    // Visual feedback: lift effect and bright glow
+    zone.group.scale.setScalar(1.05)
+
+    // Boost floor emissive for "grabbed" glow effect
+    const glowColor = new THREE.Color(zone.color)
+    floorMat.emissive.copy(glowColor)
+    floorMat.emissiveIntensity = 0.8
+
+    // Also boost ring glow
+    const ringMat = zone.ring.material as THREE.MeshStandardMaterial
+    ringMat.emissiveIntensity = 1.5
+  }
+
+  /**
+   * Update zone drag position (call on mousemove)
+   * @returns target hex and validity, or null if not dragging
+   */
+  updateZoneDrag(worldX: number, worldZ: number): { targetHex: { q: number; r: number }; isValid: boolean } | null {
+    if (!this.dragState.active || !this.dragState.ghostMesh) return null
+
+    // Convert world position to hex
+    const targetHex = this.hexGrid.cartesianToHex(worldX, worldZ)
+    const { x, z } = this.hexGrid.axialToCartesian(targetHex)
+
+    // Move ghost to target position
+    this.dragState.ghostMesh.position.set(x, 0.1, z)
+
+    // Check validity (empty or same zone)
+    const occupant = this.hexGrid.getOccupant(targetHex)
+    const isValid = !occupant || occupant === this.dragState.zoneId
+
+    // Update highlight
+    this.updateDragHighlight(targetHex, isValid)
+
+    return { targetHex, isValid }
+  }
+
+  /**
+   * Complete zone drag (commit or cancel)
+   * @returns new hex coord if committed successfully, null otherwise
+   */
+  completeZoneDrag(commit: boolean, targetHex?: { q: number; r: number }): { q: number; r: number } | null {
+    if (!this.dragState.active) return null
+
+    // Re-enable camera controls
+    this.controls.enabled = true
+
+    // Clean up ghost mesh
+    if (this.dragState.ghostMesh) {
+      this.scene.remove(this.dragState.ghostMesh)
+      this.dragState.ghostMesh.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          obj.geometry?.dispose()
+          if (Array.isArray(obj.material)) {
+            obj.material.forEach(m => m.dispose())
+          } else if (obj.material) {
+            ;(obj.material as THREE.Material).dispose()
+          }
+        }
+      })
+    }
+
+    // Clear highlight
+    this.clearDragHighlight()
+
+    // Reset zone scale and restore original emissive
+    const zone = this.dragState.zoneId ? this.zones.get(this.dragState.zoneId) : null
+    if (zone) {
+      zone.group.scale.setScalar(1.0)
+
+      // Restore original floor emissive
+      const floorMat = zone.floor.material as THREE.MeshStandardMaterial
+      if (this.dragState.originalEmissive) {
+        floorMat.emissive.copy(this.dragState.originalEmissive)
+      }
+      floorMat.emissiveIntensity = 0.3  // Default intensity
+
+      // Restore ring emissive intensity
+      const ringMat = zone.ring.material as THREE.MeshStandardMaterial
+      ringMat.emissiveIntensity = 1.0  // Default ring intensity
+    }
+
+    // Determine if we should commit
+    let result: { q: number; r: number } | null = null
+    if (commit && targetHex && this.dragState.zoneId) {
+      const occupant = this.hexGrid.getOccupant(targetHex)
+      const isValid = !occupant || occupant === this.dragState.zoneId
+      const isSamePosition = this.dragState.originalHex &&
+        targetHex.q === this.dragState.originalHex.q &&
+        targetHex.r === this.dragState.originalHex.r
+
+      if (isValid && !isSamePosition) {
+        result = this.moveZoneToHex(this.dragState.zoneId, targetHex)
+      }
+    }
+
+    // Reset drag state
+    this.dragState = { active: false, zoneId: null, originalHex: null, ghostMesh: null, highlightMesh: null, originalEmissive: null }
+    return result
+  }
+
+  /**
+   * Move a zone to a new hex position
+   */
+  private moveZoneToHex(sessionId: string, newHex: { q: number; r: number }): { q: number; r: number } {
+    // Update hex grid
+    this.hexGrid.release(sessionId)
+    this.hexGrid.occupy(newHex, sessionId)
+
+    // Get new world position
+    const { x, z } = this.hexGrid.axialToCartesian(newHex)
+
+    const zone = this.zones.get(sessionId)
+    if (zone) {
+      // Set new position directly (zone group, edge lines, side mesh)
+      zone.group.position.x = x
+      zone.group.position.z = z
+
+      if (zone.edgeLines) {
+        zone.edgeLines.position.x = x
+        zone.edgeLines.position.z = z
+      }
+      if (zone.sideMesh) {
+        zone.sideMesh.position.x = x
+        zone.sideMesh.position.z = z
+      }
+
+      // Update stored position
+      zone.position.set(x, 0, z)
+    }
+
+    // Expand/contract grid if zone moved near/away from edge
+    this.updateGridRangeForZones()
+
+    return newHex
+  }
+
+  /**
+   * Create a semi-transparent ghost zone for dragging
+   */
+  private createGhostZone(color: number): THREE.Group {
+    const group = new THREE.Group()
+
+    // Create hex platform shape
+    const hexRadius = this.hexGrid.hexRadius
+    const shape = new THREE.Shape()
+    for (let i = 0; i < 6; i++) {
+      // Pointy-top orientation: start at 90 degrees (top)
+      const angle = (Math.PI / 3) * i + Math.PI / 2
+      const px = hexRadius * Math.cos(angle)
+      const py = hexRadius * Math.sin(angle)
+      if (i === 0) shape.moveTo(px, py)
+      else shape.lineTo(px, py)
+    }
+    shape.closePath()
+
+    // Platform (semi-transparent)
+    const geometry = new THREE.ShapeGeometry(shape)
+    geometry.rotateX(-Math.PI / 2)
+    const material = new THREE.MeshBasicMaterial({
+      color: color,
+      transparent: true,
+      opacity: 0.3,
+      side: THREE.DoubleSide,
+    })
+    const platform = new THREE.Mesh(geometry, material)
+    group.add(platform)
+
+    // Edge outline
+    const points: THREE.Vector3[] = []
+    for (let i = 0; i <= 6; i++) {
+      const angle = (Math.PI / 3) * (i % 6) + Math.PI / 2
+      const px = hexRadius * Math.cos(angle)
+      const pz = hexRadius * Math.sin(angle)
+      points.push(new THREE.Vector3(px, 0, pz))
+    }
+    const lineGeometry = new THREE.BufferGeometry().setFromPoints(points)
+    const lineMaterial = new THREE.LineBasicMaterial({
+      color: color,
+      transparent: true,
+      opacity: 0.6,
+    })
+    const outline = new THREE.Line(lineGeometry, lineMaterial)
+    group.add(outline)
+
+    return group
+  }
+
+  /**
+   * Update drag target highlight
+   */
+  private updateDragHighlight(targetHex: { q: number; r: number }, isValid: boolean): void {
+    // Remove old highlight
+    this.clearDragHighlight()
+
+    // Create new highlight
+    const { x, z } = this.hexGrid.axialToCartesian(targetHex)
+    const hexRadius = this.hexGrid.hexRadius * 0.95 // Slightly smaller
+
+    const shape = new THREE.Shape()
+    for (let i = 0; i < 6; i++) {
+      const angle = (Math.PI / 3) * i + Math.PI / 2
+      const px = hexRadius * Math.cos(angle)
+      const py = hexRadius * Math.sin(angle)
+      if (i === 0) shape.moveTo(px, py)
+      else shape.lineTo(px, py)
+    }
+    shape.closePath()
+
+    const geometry = new THREE.ShapeGeometry(shape)
+    geometry.rotateX(-Math.PI / 2)
+    const material = new THREE.MeshBasicMaterial({
+      color: isValid ? 0x00ff88 : 0xff4444,
+      transparent: true,
+      opacity: 0.25,
+      side: THREE.DoubleSide,
+    })
+    const highlight = new THREE.Mesh(geometry, material)
+    highlight.position.set(x, 0.05, z)
+    this.scene.add(highlight)
+    this.dragState.highlightMesh = highlight
+  }
+
+  /**
+   * Clear drag highlight mesh
+   */
+  private clearDragHighlight(): void {
+    if (this.dragState.highlightMesh) {
+      this.scene.remove(this.dragState.highlightMesh)
+      this.dragState.highlightMesh.geometry.dispose()
+      ;(this.dragState.highlightMesh.material as THREE.Material).dispose()
+      this.dragState.highlightMesh = null
     }
   }
 
@@ -1490,9 +1804,10 @@ export class WorkshopScene {
     const sprite = this.createTextTileSprite(tile.text, tile.color)
 
     // Position at hex center, accounting for painted hex height
+    // Float well above painted surface for visibility
     const { x, z } = this.hexGrid.axialToCartesian(tile.position)
     const hexHeight = this.getPaintedHexHeight(tile.position)
-    sprite.position.set(x, 0.5 + hexHeight, z)
+    sprite.position.set(x, 2.0 + hexHeight, z)
 
     this.scene.add(sprite)
     this.textTileSprites.set(tile.id, { sprite, tile })
@@ -1517,7 +1832,7 @@ export class WorkshopScene {
     // Update position if changed (including height for painted hexes)
     const { x, z } = this.hexGrid.axialToCartesian(tile.position)
     const hexHeight = this.getPaintedHexHeight(tile.position)
-    entry.sprite.position.set(x, 0.5 + hexHeight, z)
+    entry.sprite.position.set(x, 2.0 + hexHeight, z)
 
     // Update text/color if changed
     if (entry.tile.text !== tile.text || entry.tile.color !== tile.color) {
@@ -1583,9 +1898,11 @@ export class WorkshopScene {
     const material = new THREE.SpriteMaterial({
       map: texture,
       transparent: true,
-      depthTest: false,
+      depthTest: true,  // Allow proper depth sorting with painted hexes
+      depthWrite: false,  // But don't block things behind it
     })
     const sprite = new THREE.Sprite(material)
+    sprite.renderOrder = 1000  // Render after most scene objects
 
     // Must maintain canvas aspect ratio (2:1) to avoid text distortion
     // Scale uniformly based on line count
@@ -2280,6 +2597,10 @@ export class WorkshopScene {
     // Collect ALL line segments into one array
     // LineSegments needs pairs: [start1, end1, start2, end2, ...]
     const vertices: number[] = []
+    const colors: number[] = []  // Vertex colors for distance-based fade
+
+    // Base color (cyan) - will fade toward black at edges
+    const baseColor = new THREE.Color(0x4ac8e8)
 
     // Precompute hex corner angles (pointy-top orientation)
     const angles: number[] = []
@@ -2292,9 +2613,18 @@ export class WorkshopScene {
       for (let r = -gridRange; r <= gridRange; r++) {
         // Skip if too far from center (keep it roughly circular)
         // Uses cube coordinate constraint: |q| + |r| + |s| / 2 <= range
-        if (Math.abs(q) + Math.abs(r) + Math.abs(-q - r) > gridRange * 2) continue
+        const hexDist = (Math.abs(q) + Math.abs(r) + Math.abs(-q - r)) / 2
+        if (hexDist > gridRange) continue
 
         const { x, z } = this.hexGrid.axialToCartesian({ q, r })
+
+        // Calculate fade: full opacity at center, fades to 0 at edge
+        // Start fading at 40% of range, fully transparent at 100%
+        const fadeStart = gridRange * 0.4
+        const fade = hexDist <= fadeStart
+          ? 1.0
+          : 1.0 - ((hexDist - fadeStart) / (gridRange - fadeStart))
+        const alpha = Math.max(0, Math.min(1, fade))
 
         // Add 6 line segments for this hex
         for (let i = 0; i < 6; i++) {
@@ -2307,12 +2637,17 @@ export class WorkshopScene {
             0,
             z + hexRadius * Math.sin(startAngle)
           )
+          // Color for start point (fade RGB toward black)
+          colors.push(baseColor.r * alpha, baseColor.g * alpha, baseColor.b * alpha)
+
           // End point
           vertices.push(
             x + hexRadius * Math.cos(endAngle),
             0,
             z + hexRadius * Math.sin(endAngle)
           )
+          // Color for end point
+          colors.push(baseColor.r * alpha, baseColor.g * alpha, baseColor.b * alpha)
         }
       }
     }
@@ -2320,9 +2655,10 @@ export class WorkshopScene {
     // Create single merged geometry
     const geometry = new THREE.BufferGeometry()
     geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3))
+    geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3))
 
     const material = new THREE.LineBasicMaterial({
-      color: 0x4ac8e8,  // Cyan/ice blue
+      vertexColors: true,  // Use per-vertex colors for fade effect
       transparent: true,
       opacity: 0.35,
     })
@@ -2360,8 +2696,18 @@ export class WorkshopScene {
   start(): void {
     this.fpsElement = document.getElementById('fps')
 
-    const animate = () => {
+    // Framerate limiting - 30fps is plenty for a visualization dashboard
+    const targetFPS = 30
+    const frameInterval = 1000 / targetFPS
+    let lastFrameTime = 0
+
+    const animate = (currentTime: number = 0) => {
       this.animationId = requestAnimationFrame(animate)
+
+      // Skip frame if not enough time has passed
+      const elapsed = currentTime - lastFrameTime
+      if (elapsed < frameInterval) return
+      lastFrameTime = currentTime - (elapsed % frameInterval)
 
       const delta = this.clock.getDelta()
 
@@ -2395,6 +2741,15 @@ export class WorkshopScene {
 
       // Update controls
       this.controls.update()
+
+      // Move world hex grid to follow camera target (snapped to hex grid)
+      if (this.worldHexGrid) {
+        const target = this.controls.target
+        const snappedHex = this.hexGrid.cartesianToHex(target.x, target.z)
+        const snappedPos = this.hexGrid.axialToCartesian(snappedHex)
+        this.worldHexGrid.position.x = snappedPos.x
+        this.worldHexGrid.position.z = snappedPos.z
+      }
 
       // Update time accumulator
       this.time += delta
@@ -3162,7 +3517,7 @@ export class WorkshopScene {
       if (entry.tile.position.q === hex.q && entry.tile.position.r === hex.r) {
         const { x, z } = this.hexGrid.axialToCartesian(hex)
         const height = this.getPaintedHexHeight(hex)
-        entry.sprite.position.set(x, 0.5 + height, z)
+        entry.sprite.position.set(x, 2.0 + height, z)
         break
       }
     }
@@ -3337,6 +3692,13 @@ export class WorkshopScene {
   }
 
   /**
+   * Get the WebGL renderer (for debugging/stats)
+   */
+  getRenderer(): THREE.WebGLRenderer {
+    return this.renderer
+  }
+
+  /**
    * Get current grid range (number of hex rings)
    */
   getGridRange(): number {
@@ -3362,6 +3724,36 @@ export class WorkshopScene {
 
     // Create new grid with updated range
     this.createWorldHexGrid()
+  }
+
+  /**
+   * Update grid range dynamically based on zone positions.
+   * Expands to cover all zones plus padding, contracts when zones are removed.
+   */
+  updateGridRangeForZones(): void {
+    let maxDistance = 0
+
+    // Find the furthest zone from center
+    for (const zone of this.zones.values()) {
+      const hexCoord = this.hexGrid.cartesianToHex(zone.position.x, zone.position.z)
+      const distance = this.hexGrid.distance(hexCoord, { q: 0, r: 0 })
+      maxDistance = Math.max(maxDistance, distance)
+    }
+
+    // Also consider painted hexes (they might extend further than zones)
+    for (const key of this.paintedHexes.keys()) {
+      const [q, r] = key.split(',').map(Number)
+      const distance = this.hexGrid.distance({ q, r }, { q: 0, r: 0 })
+      maxDistance = Math.max(maxDistance, distance)
+    }
+
+    // Calculate required range with padding
+    const requiredRange = Math.max(this.MIN_GRID_RANGE, maxDistance + this.GRID_PADDING)
+
+    // Only rebuild if range changed
+    if (requiredRange !== this.gridRange) {
+      this.setGridRange(requiredRange)
+    }
   }
 
   dispose(): void {
