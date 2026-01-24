@@ -1058,10 +1058,11 @@ function startTokenPolling(): void {
 function detectPermissionPrompt(output: string): { tool: string; context: string; options: PermissionOption[] } | null {
   const lines = output.split('\n')
 
-  // Look for "Do you want to proceed?" OR "Would you like to proceed?" in recent output
+  // Look for "Do you want to [action]?" OR "Would you like to [action]?" in recent output
+  // Matches: "to proceed?", "to create file.md?", "to run command?", "to edit file?", etc.
   let proceedLineIdx = -1
   for (let i = lines.length - 1; i >= Math.max(0, lines.length - 30); i--) {
-    if (/(Do you want|Would you like) to proceed\?/i.test(lines[i])) {
+    if (/(Do you want|Would you like) to \w+.*\?/i.test(lines[i])) {
       proceedLineIdx = i
       break
     }
@@ -2022,19 +2023,34 @@ function addEvent(event: ClaudeEvent) {
   if (managedSession) {
     let textToCheck = ''
 
-    // Check stop events for response text
+    // Reset tracking on user_prompt_submit (new turn starting)
+    if (event.type === 'user_prompt_submit') {
+      managedSession.lastProcessedTextLength = 0
+    }
+
+    // Check stop events for response text (end of turn)
     if (event.type === 'stop') {
       const stopEvent = event as StopEvent
       if (stopEvent.response) {
         textToCheck = stopEvent.response
       }
+      // Reset for next turn after processing
+      managedSession.lastProcessedTextLength = 0
     }
 
     // Check pre_tool_use events for assistantText
+    // Only process NEW text to avoid duplicate messages
     if (event.type === 'pre_tool_use') {
       const preEvent = event as PreToolUseEvent
       if (preEvent.assistantText) {
-        textToCheck = preEvent.assistantText
+        const fullText = preEvent.assistantText
+        const lastLen = managedSession.lastProcessedTextLength || 0
+
+        // Only process text beyond what we've already seen
+        if (fullText.length > lastLen) {
+          textToCheck = fullText.slice(lastLen)
+          managedSession.lastProcessedTextLength = fullText.length
+        }
       }
     }
 

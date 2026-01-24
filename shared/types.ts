@@ -323,6 +323,8 @@ export interface ManagedSession {
   }
   /** Whether this session is awaiting its Vibecraft induction message */
   awaitingInduction?: boolean
+  /** Length of assistantText already processed for @mentions (runtime only, prevents duplicates) */
+  lastProcessedTextLength?: number
 }
 
 /** Git repository status */
