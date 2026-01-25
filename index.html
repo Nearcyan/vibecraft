@@ -114,12 +114,23 @@
         <!-- Session Management -->
         <div id="sessions-panel">
           <div id="sessions-list">
-            <div class="session-item all-sessions active" data-session="all">
-              <div class="session-hotkey">0</div>
-              <div class="session-icon">📋</div>
-              <div class="session-info">
-                <div class="session-name">All Sessions</div>
-                <div class="session-detail" id="all-sessions-count">No active sessions</div>
+            <div class="session-tabs-row">
+              <div class="session-item all-sessions active" data-session="all">
+                <div class="session-hotkey">0</div>
+                <div class="session-icon">📋</div>
+                <div class="session-info">
+                  <div class="session-name">All Sessions</div>
+                  <div class="session-detail" id="all-sessions-count">No active</div>
+                </div>
+              </div>
+              <div class="session-item vibecraft-inbox" data-session="@vibecraft">
+                <div class="session-hotkey" title="Alt+V">V</div>
+                <div class="session-icon">📨</div>
+                <div class="session-info">
+                  <div class="session-name">@Vibecraft</div>
+                  <div class="session-detail" id="vibecraft-inbox-count">Inbox</div>
+                </div>
+                <div class="vibecraft-unread-badge" id="vibecraft-unread-badge" style="display: none;">0</div>
               </div>
             </div>
             <div id="managed-sessions"></div>
@@ -373,6 +384,36 @@
 
         <div class="permission-buttons" id="permission-buttons">
           <!-- Buttons will be generated dynamically based on options -->
+        </div>
+      </div>
+    </div>
+
+    <!-- Restart Confirm Modal -->
+    <div id="restart-confirm-modal">
+      <div class="modal-content restart-confirm-modal-content">
+        <div class="modal-header">
+          <span class="restart-badge">Restart Session</span>
+          <h3>Restart <span class="restart-zone-name" id="restart-zone-name">Zone</span>?</h3>
+        </div>
+
+        <div class="restart-info">
+          <div class="restart-info-row">
+            <span class="restart-label">Session ID:</span>
+            <span class="restart-value" id="restart-session-id">...</span>
+          </div>
+        </div>
+
+        <div class="restart-warning">
+          Session permissions will need to be re-approved after restart.
+        </div>
+
+        <div class="restart-buttons">
+          <button type="button" class="restart-btn restart-btn-cancel" id="restart-cancel-btn">
+            Cancel
+          </button>
+          <button type="button" class="restart-btn restart-btn-confirm" id="restart-confirm-btn">
+            Restart
+          </button>
         </div>
       </div>
     </div>

@@ -63,6 +63,53 @@
   gap: 6px;
 }
 
+/* Top tabs row - All Sessions and @Vibecraft side by side */
+.session-tabs-row {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.session-tabs-row .session-item {
+  flex: 1;
+  min-width: 0;  /* Allow shrinking */
+}
+
+.session-tabs-row .session-info {
+  overflow: hidden;
+}
+
+.session-tabs-row .session-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.session-tabs-row .session-detail {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* @Vibecraft inbox badge */
+.vibecraft-unread-badge {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  background: #ef4444;
+  color: white;
+  font-size: 10px;
+  font-weight: 700;
+  min-width: 16px;
+  height: 16px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 4px;
+  box-shadow: 0 0 6px rgba(239, 68, 68, 0.5);
+}
+
 /* Unified session item style - compact card layout */
 .session-item {
   display: flex;
@@ -127,6 +174,11 @@
   box-shadow: 0 0 6px rgba(239, 68, 68, 0.4);
 }
 
+.session-item .session-status.stopped {
+  background: #6b7280;
+  box-shadow: 0 0 6px rgba(107, 114, 128, 0.4);
+}
+
 /* Offline session styling */
 .session-item:has(.session-status.offline) {
   background: rgba(239, 68, 68, 0.08);
@@ -135,6 +187,16 @@
 
 .session-item:has(.session-status.offline):hover {
   background: rgba(239, 68, 68, 0.15);
+}
+
+/* Stopped session styling (Claude exited but tmux alive) */
+.session-item:has(.session-status.stopped) {
+  background: rgba(107, 114, 128, 0.08);
+  border: 1px solid rgba(107, 114, 128, 0.2);
+}
+
+.session-item:has(.session-status.stopped):hover {
+  background: rgba(107, 114, 128, 0.15);
 }
 
 .session-item .session-info {

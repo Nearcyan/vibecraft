@@ -148,6 +148,8 @@ export interface InterInstanceMessageEvent extends BaseEvent {
   targetSessionName: string
   /** The message content */
   message: string
+  /** Whether the message is queued for delivery (target is busy) */
+  queued?: boolean
   /** Whether the message was successfully delivered */
   delivered: boolean
   /** Error message if delivery failed */
@@ -180,6 +182,13 @@ export interface PermissionOption {
   label: string    // "Yes", "Yes, and always allow...", "No"
 }
 
+/** Queued prompt info */
+export interface QueuedPromptInfo {
+  id: string
+  content: string
+  queuedAt: number
+}
+
 /** Server -> Client messages */
 export type ServerMessage =
   | { type: 'event'; payload: ClaudeEvent }
@@ -192,6 +201,10 @@ export type ServerMessage =
   | { type: 'permission_prompt'; payload: { sessionId: string; tool: string; context: string; options: PermissionOption[] } }
   | { type: 'permission_resolved'; payload: { sessionId: string } }
   | { type: 'text_tiles'; payload: TextTile[] }
+  | { type: 'output_stream'; payload: { sessionId: string; lines: string[] } }
+  | { type: 'prompt_queued'; payload: { sessionId: string; sessionName: string; prompt: QueuedPromptInfo } }
+  | { type: 'prompt_delivered'; payload: { sessionId: string; promptId: string } }
+  | { type: 'prompts_delivered'; payload: { sessionId: string; promptIds: string[] } }
 
 /** Client -> Server messages */
 export type ClientMessage =
@@ -287,7 +300,7 @@ export interface TaskToolInput {
 // ============================================================================
 
 /** Status of a managed Claude session */
-export type SessionStatus = 'idle' | 'working' | 'waiting' | 'offline'
+export type SessionStatus = 'idle' | 'working' | 'waiting' | 'offline' | 'stopped'
 
 /** A managed Claude session */
 export interface ManagedSession {

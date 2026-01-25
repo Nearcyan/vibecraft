@@ -74,6 +74,7 @@ export interface KeyboardShortcutContext {
 
   /** Callbacks */
   onSelectManagedSession: (id: string | null) => void
+  onSelectVibecraftInbox: () => void
   onFocusSession: (sessionId: string) => void
   onGoToNextAttention: () => void
   onUpdateAttentionBadge: () => void
@@ -244,6 +245,13 @@ export function setupKeyboardShortcuts(ctx: KeyboardShortcutContext): void {
         modal.classList.add('visible')
         setTimeout(() => nameInput?.focus(), 100)
       }
+      return
+    }
+
+    // Alt+V for @Vibecraft inbox
+    if (e.altKey && (e.key === 'v' || e.key === 'V')) {
+      e.preventDefault()
+      ctx.onSelectVibecraftInbox()
       return
     }
 

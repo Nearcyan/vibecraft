@@ -929,6 +929,126 @@
   background: rgba(156, 163, 175, 0.3);
 }
 
+/* Restart Confirm Modal */
+#restart-confirm-modal {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: rgba(0, 0, 0, 0.85);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 2000;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.3s, visibility 0.3s;
+}
+
+#restart-confirm-modal.visible {
+  opacity: 1;
+  visibility: visible;
+}
+
+.restart-confirm-modal-content {
+  max-width: 500px;
+  width: 90%;
+}
+
+.restart-badge {
+  display: inline-block;
+  background: rgba(59, 130, 246, 0.2);
+  color: #3b82f6;
+  padding: 4px 10px;
+  border-radius: 12px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  margin-bottom: 8px;
+}
+
+.restart-zone-name {
+  color: #a78bfa;
+  font-family: monospace;
+  background: rgba(167, 139, 250, 0.15);
+  padding: 2px 8px;
+  border-radius: 4px;
+}
+
+.restart-info {
+  background: rgba(0, 0, 0, 0.4);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 8px;
+  padding: 12px;
+  margin-bottom: 12px;
+}
+
+.restart-info-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.restart-label {
+  color: rgba(255, 255, 255, 0.5);
+  font-size: 12px;
+}
+
+.restart-value {
+  font-family: monospace;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.8);
+}
+
+.restart-warning {
+  background: rgba(251, 146, 60, 0.1);
+  border: 1px solid rgba(251, 146, 60, 0.3);
+  border-radius: 8px;
+  padding: 12px;
+  font-size: 12px;
+  color: #fb923c;
+  margin-bottom: 16px;
+}
+
+.restart-buttons {
+  display: flex;
+  gap: 12px;
+}
+
+.restart-btn {
+  flex: 1;
+  padding: 12px 16px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s;
+  border: 1px solid transparent;
+  text-align: center;
+}
+
+.restart-btn-cancel {
+  background: rgba(156, 163, 175, 0.15);
+  color: #9ca3af;
+  border-color: rgba(156, 163, 175, 0.3);
+}
+
+.restart-btn-cancel:hover {
+  background: rgba(156, 163, 175, 0.25);
+}
+
+.restart-btn-confirm {
+  background: rgba(59, 130, 246, 0.15);
+  color: #3b82f6;
+  border-color: rgba(59, 130, 246, 0.3);
+}
+
+.restart-btn-confirm:hover {
+  background: rgba(59, 130, 246, 0.25);
+}
+
 /* Not connected overlay */
 #not-connected-overlay {
   position: fixed;

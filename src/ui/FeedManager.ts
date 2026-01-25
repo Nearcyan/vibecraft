@@ -93,6 +93,7 @@ export class FeedManager {
 
   /**
    * Filter feed items by session ID
+   * Special filter: '@vibecraft' shows only operator messages
    */
   setFilter(sessionId: string | null): void {
     if (!this.feedEl) return
@@ -103,14 +104,27 @@ export class FeedManager {
       const itemEl = item as HTMLElement
       const itemSession = itemEl.dataset.sessionId
 
-      // Show all if no filter, or show matching session
-      let shouldShow = sessionId === null || itemSession === sessionId
+      let shouldShow: boolean
 
-      // For inter-instance messages, also show if filter matches source or target
-      if (!shouldShow && itemEl.classList.contains('inter-instance-message')) {
-        const source = itemEl.dataset.sourceSessionId
-        const target = itemEl.dataset.targetSessionId
-        shouldShow = source === sessionId || target === sessionId
+      // Special filter for @Vibecraft inbox - only show operator messages
+      if (sessionId === '@vibecraft') {
+        if (itemEl.classList.contains('inter-instance-message')) {
+          const source = itemEl.dataset.sourceSessionId
+          const target = itemEl.dataset.targetSessionId
+          // Show messages to or from 'vibecraft'
+          shouldShow = source === 'vibecraft' || target === 'vibecraft'
+        } else {
+          shouldShow = false  // Hide non-message items in @Vibecraft view
+        }
+      } else {
+        // Show all if no filter, or show matching session
+        shouldShow = sessionId === null || itemSession === sessionId
+
+        // For inter-instance messages, only show in sender's feed (recipient sees batched paste)
+        if (!shouldShow && itemEl.classList.contains('inter-instance-message')) {
+          const source = itemEl.dataset.sourceSessionId
+          shouldShow = source === sessionId
+        }
       }
 
       itemEl.style.display = shouldShow ? '' : 'none'
@@ -222,8 +236,27 @@ export class FeedManager {
   /**
    * Add an event to the feed
    */
+  // Track queued inter-zone message IDs for updating when delivered
+  private queuedMessageItems = new Map<string, HTMLElement>()
+
   add(event: ClaudeEvent, sessionColor?: number): void {
     if (!this.feedEl) return
+
+    // Handle updates for inter-instance messages (queued → delivered)
+    if (event.type === 'inter_instance_message') {
+      const msgEvent = event as InterInstanceMessageEvent
+      const existingItem = this.queuedMessageItems.get(event.id)
+      if (existingItem && msgEvent.delivered) {
+        // Update queued message to delivered
+        existingItem.classList.remove('message-queued')
+        const badge = existingItem.querySelector('.queued-badge')
+        if (badge) badge.remove()
+        const icon = existingItem.querySelector('.feed-item-icon')
+        if (icon) icon.textContent = '📤'
+        this.queuedMessageItems.delete(event.id)
+        return
+      }
+    }
 
     // Skip duplicates
     if (this.eventIds.has(event.id)) {
@@ -491,6 +524,20 @@ export class FeedManager {
             </div>
             <div class="feed-item-content message-text">${escapeHtml(e.message)}</div>
           `
+        } else if (e.queued) {
+          // Message queued for delivery (target is busy)
+          item.classList.add('message-queued')
+          item.innerHTML = `
+            <div class="feed-item-header">
+              <div class="feed-item-icon">⏳</div>
+              <div class="feed-item-title">${escapeHtml(e.sourceSessionName)} → ${escapeHtml(e.targetSessionName)}</div>
+              <div class="queued-badge">Queued</div>
+              <div class="feed-item-time">${new Date(event.timestamp).toLocaleTimeString()}</div>
+            </div>
+            <div class="feed-item-content message-text">${escapeHtml(e.message)}</div>
+          `
+          // Track for update when delivered
+          this.queuedMessageItems.set(event.id, item)
         } else {
           // Failed delivery
           item.classList.add('message-failed')
@@ -517,12 +564,25 @@ export class FeedManager {
     this.feedEl.appendChild(item)
 
     // Apply active filter - hide item if it doesn't match
-    // For inter_instance_message, show if filter matches source OR target
-    let matchesFilter = this.activeFilter === null || event.sessionId === this.activeFilter
-    if (!matchesFilter && event.type === 'inter_instance_message') {
-      const msgEvent = event as InterInstanceMessageEvent
-      matchesFilter = msgEvent.sourceSessionId === this.activeFilter ||
-                      msgEvent.targetSessionId === this.activeFilter
+    // For inter_instance_message: only show in SENDER's feed (recipient sees the actual paste)
+    // Exception: @vibecraft inbox shows messages both to and from vibecraft
+    let matchesFilter: boolean
+    if (this.activeFilter === '@vibecraft') {
+      // @Vibecraft inbox - only show inter-instance messages to/from vibecraft
+      if (event.type === 'inter_instance_message') {
+        const msgEvent = event as InterInstanceMessageEvent
+        matchesFilter = msgEvent.sourceSessionId === 'vibecraft' ||
+                        msgEvent.targetSessionId === 'vibecraft'
+      } else {
+        matchesFilter = false
+      }
+    } else {
+      matchesFilter = this.activeFilter === null || event.sessionId === this.activeFilter
+      if (!matchesFilter && event.type === 'inter_instance_message') {
+        const msgEvent = event as InterInstanceMessageEvent
+        // Only show in sender's feed, not recipient's (recipient sees the batched paste)
+        matchesFilter = msgEvent.sourceSessionId === this.activeFilter
+      }
     }
 
     if (!matchesFilter) {
@@ -551,6 +611,76 @@ export class FeedManager {
         }
       })
     })
+  }
+
+  // Track queued prompt IDs for marking as delivered
+  private queuedPromptItems = new Map<string, HTMLElement>()
+
+  /**
+   * Add a queued prompt indicator to the feed
+   */
+  addQueuedPrompt(sessionId: string, sessionName: string, promptId: string, content: string, queuedAt: number, sessionColor?: number): void {
+    if (!this.feedEl) return
+
+    this.removeEmptyState()
+
+    const item = document.createElement('div')
+    item.className = 'feed-item user-prompt queued'
+    item.dataset.promptId = promptId
+    item.dataset.sessionId = sessionId
+
+    // Apply session color as left border
+    if (sessionColor !== undefined) {
+      item.style.borderLeftColor = `#${sessionColor.toString(16).padStart(6, '0')}`
+      item.style.borderLeftWidth = '3px'
+      item.style.borderLeftStyle = 'solid'
+    }
+
+    item.innerHTML = `
+      <div class="feed-item-header">
+        <div class="feed-item-icon">⏳</div>
+        <div class="feed-item-title">You → ${escapeHtml(sessionName)}</div>
+        <div class="queued-badge">Queued</div>
+        <div class="feed-item-time">${new Date(queuedAt).toLocaleTimeString()}</div>
+      </div>
+      <div class="feed-item-content prompt-text">${escapeHtml(content)}</div>
+    `
+
+    this.queuedPromptItems.set(promptId, item)
+    this.feedEl.appendChild(item)
+
+    // Apply filter
+    if (this.activeFilter !== null && sessionId !== this.activeFilter) {
+      item.style.display = 'none'
+    } else {
+      this.scrollToBottom()
+    }
+  }
+
+  /**
+   * Mark a queued prompt as delivered
+   */
+  markPromptDelivered(promptId: string): void {
+    const item = this.queuedPromptItems.get(promptId)
+    if (!item) return
+
+    item.classList.remove('queued')
+    item.classList.add('delivered')
+
+    // Update the badge
+    const badge = item.querySelector('.queued-badge')
+    if (badge) {
+      badge.textContent = 'Sent'
+      badge.classList.add('delivered')
+    }
+
+    // Update the icon
+    const icon = item.querySelector('.feed-item-icon')
+    if (icon) {
+      icon.textContent = '💬'
+    }
+
+    this.queuedPromptItems.delete(promptId)
   }
 
   /**

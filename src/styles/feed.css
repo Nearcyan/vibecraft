@@ -527,6 +527,17 @@
   font-size: 12px;
 }
 
+/* Queued inter-zone messages (target is busy) */
+.feed-item.inter-instance-message.message-queued {
+  background: rgba(251, 191, 36, 0.12);
+  border-color: rgba(251, 191, 36, 0.35);
+  opacity: 0.85;
+}
+
+.feed-item.inter-instance-message.message-queued .feed-item-icon {
+  animation: pulse-queue 2s ease-in-out infinite;
+}
+
 /* Messages TO operator (@Vibecraft) - high contrast, pulsing */
 .feed-item.inter-instance-message.message-to-operator {
   background: linear-gradient(135deg, rgba(251, 191, 36, 0.2), rgba(245, 158, 11, 0.15));
@@ -622,4 +633,42 @@
     opacity: 1;
     transform: translateY(-4px);
   }
+}
+
+/* Queued prompt styling */
+.feed-item.user-prompt.queued {
+  background: rgba(251, 191, 36, 0.12);
+  border-color: rgba(251, 191, 36, 0.35);
+  opacity: 0.85;
+}
+
+.feed-item.user-prompt.queued .feed-item-icon {
+  animation: pulse-queue 2s ease-in-out infinite;
+}
+
+@keyframes pulse-queue {
+  0%, 100% { opacity: 0.7; }
+  50% { opacity: 1; }
+}
+
+.queued-badge {
+  font-size: 10px;
+  padding: 2px 8px;
+  background: rgba(251, 191, 36, 0.3);
+  border: 1px solid rgba(251, 191, 36, 0.5);
+  border-radius: 10px;
+  color: #fcd34d;
+  font-weight: 500;
+}
+
+.queued-badge.delivered {
+  background: rgba(74, 222, 128, 0.2);
+  border-color: rgba(74, 222, 128, 0.4);
+  color: #4ade80;
+}
+
+.feed-item.user-prompt.delivered {
+  background: rgba(167, 139, 250, 0.1);
+  border-color: rgba(167, 139, 250, 0.3);
+  opacity: 1;
 }

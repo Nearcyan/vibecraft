@@ -89,6 +89,7 @@ const DEBUG = process.env.VIBECRAFT_DEBUG === 'true'
 const TMUX_SESSION = process.env.VIBECRAFT_TMUX_SESSION ?? DEFAULTS.TMUX_SESSION
 const SESSIONS_FILE = resolve(expandHome(process.env.VIBECRAFT_SESSIONS_FILE ?? DEFAULTS.SESSIONS_FILE))
 const TILES_FILE = resolve(expandHome(process.env.VIBECRAFT_TILES_FILE ?? '~/.vibecraft/data/tiles.json'))
+const RESTART_RECOVERY_FILE = resolve(expandHome('~/.vibecraft/data/restart-recovery.json'))
 
 /** Time before a "working" session auto-transitions to idle (failsafe for missed events) */
 const WORKING_TIMEOUT_MS = 120_000 // 2 minutes
@@ -289,65 +290,90 @@ async function sendToTmuxSafe(tmuxSession: string, text: string): Promise<void> 
  * Parse @mentions from text.
  * Supports: @SessionName message or @"Session Name" message for names with spaces.
  * Also supports multi-recipient: @Zone1 @Zone2 @Zone3 message (same message to all)
+ * Messages can span multiple lines - captured until the next @mention at line start or end of text.
  * Returns array of { sessionName, message } objects.
  */
 function parseMentions(text: string): Array<{ sessionName: string; message: string }> {
   const results: Array<{ sessionName: string; message: string }> = []
   const reservedCommands = ['who', 'induct']
 
-  // Only parse @mentions that appear at the START of a line
-  // This prevents matching explanatory text like "use @SessionName to..."
   const lines = text.split('\n')
+  let currentRecipients: string[] = []
+  let currentMessageLines: string[] = []
 
-  for (const line of lines) {
+  // Helper to flush accumulated message to recipients
+  const flushMessage = () => {
+    if (currentRecipients.length > 0 && currentMessageLines.length > 0) {
+      const message = currentMessageLines.join('\n').trim()
+      if (message.length > 0) {
+        for (const recipient of currentRecipients) {
+          results.push({ sessionName: recipient, message })
+        }
+      }
+    }
+    currentRecipients = []
+    currentMessageLines = []
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
     const trimmedLine = line.trim()
-    if (!trimmedLine.startsWith('@')) continue
 
-    // Extract all leading @mentions and the remaining message
-    const recipients: string[] = []
-    let remaining = trimmedLine
+    // Check if this line starts with @mention(s)
+    if (trimmedLine.startsWith('@')) {
+      // Extract all leading @mentions
+      const recipients: string[] = []
+      let remaining = trimmedLine
 
-    // Pattern for @mentions: @"quoted name" or @simple-name
-    const mentionPattern = /^@(?:"([^"]+)"|(\[\w-]+(?:\s*\(\d+\))?))\s*/
-
-    while (remaining.startsWith('@')) {
-      // Try quoted name first: @"Name With Spaces"
-      const quotedMatch = remaining.match(/^@"([^"]+)"\s*/)
-      if (quotedMatch) {
-        const name = quotedMatch[1].trim()
-        if (!reservedCommands.includes(name.toLowerCase())) {
-          recipients.push(name)
+      while (remaining.startsWith('@')) {
+        // Try quoted name first: @"Name With Spaces"
+        const quotedMatch = remaining.match(/^@"([^"]+)"\s*/)
+        if (quotedMatch) {
+          const name = quotedMatch[1].trim()
+          if (!reservedCommands.includes(name.toLowerCase())) {
+            recipients.push(name)
+          }
+          remaining = remaining.slice(quotedMatch[0].length)
+          continue
         }
-        remaining = remaining.slice(quotedMatch[0].length)
-        continue
+
+        // Try simple name: @SimpleName or @Name-With-Hyphens
+        const simpleMatch = remaining.match(/^@([\w-]+(?:\s*\(\d+\))?)\s*/)
+        if (simpleMatch) {
+          const name = simpleMatch[1].trim()
+          if (!reservedCommands.includes(name.toLowerCase())) {
+            recipients.push(name)
+          }
+          remaining = remaining.slice(simpleMatch[0].length)
+          continue
+        }
+
+        // No valid @mention found, break
+        break
       }
 
-      // Try simple name: @SimpleName or @Name-With-Hyphens
-      const simpleMatch = remaining.match(/^@([\w-]+(?:\s*\(\d+\))?)\s*/)
-      if (simpleMatch) {
-        const name = simpleMatch[1].trim()
-        if (!reservedCommands.includes(name.toLowerCase())) {
-          recipients.push(name)
+      // If we found valid recipients, this starts a new message block
+      if (recipients.length > 0) {
+        // Flush any previous message first
+        flushMessage()
+
+        currentRecipients = recipients
+        // Start message with remaining text on same line (if any)
+        if (remaining.trim().length > 0) {
+          currentMessageLines.push(remaining.trim())
         }
-        remaining = remaining.slice(simpleMatch[0].length)
         continue
       }
-
-      // No valid @mention found, break
-      break
     }
 
-    // If we have recipients and a message, add them all
-    const message = remaining.trim()
-    if (recipients.length > 0 && message.length > 0) {
-      for (const recipient of recipients) {
-        results.push({
-          sessionName: recipient,
-          message: message
-        })
-      }
+    // If we're in a message block, accumulate this line
+    if (currentRecipients.length > 0) {
+      currentMessageLines.push(line)
     }
   }
+
+  // Flush any remaining message
+  flushMessage()
 
   return results
 }
@@ -495,20 +521,11 @@ async function waitForClaudeReady(session: ManagedSession): Promise<void> {
  * Send Vibecraft instructions to a newly created session
  */
 async function sendVibecraftInstructions(session: ManagedSession): Promise<void> {
-  const instructions = `[Vibecraft] You are "${session.name}". Inter-instance messaging enabled.
-- @SessionName message  → Send to session
-- @Name1 @Name2 message → Send to multiple (CC-style)
-- @all message          → Broadcast to all (use sparingly)
-- @Vibecraft message    → Send to operator/human
-- @who                  → List online sessions
-These work through your text output. Write @who or @Name, the system routes it. No tools/functions required.
-Note: Mentions only trigger at line start. Mid-line references are safe.
-- Protocol: ACK, WILCO, COMPLETE, NEGATIVE, STANDBY
-
-Only use mentions for new information. Acknowledgments don't need replies.
-Messages are limited to ~50KB. For large data, write to a file and share the path instead.
-
-Respond with your zone name, working directory, then "ready to work".`
+  const instructions = `[Vibecraft] You are "${session.name}".
+Messaging: @Name message | @all broadcast | @Vibecraft to operator | @who list sessions
+Respond only with substance. Delivery is confirmed - no ACKs needed.
+Messages limited to ~50KB. For large data, write to file and share path.
+Confirm: zone name, working directory, "ready to work".`
 
   await sendSystemMessage(session, instructions)
   log(`Sent Vibecraft instructions to ${session.name}`)
@@ -669,10 +686,12 @@ async function processInterInstanceMessages(
       await sendSystemMessage(sourceSession,
         `[System] Message to "${sessionName}" blocked: permission prompt active. Try again later.`)
     } else {
-      // Queue for batched delivery (event will be broadcast when queue flushes)
+      // Queue for batched delivery - mark as queued and broadcast to sender's feed
+      event.queued = true
       queueMessage(targetSession, sourceSession.name, message, event)
-      log(`Message queued from ${sourceSession.name} to ${targetSession.name}`)
-      continue  // Don't broadcast yet - will happen on flush
+      // Broadcast queued status so sender sees it in their feed
+      broadcast({ type: 'event', payload: event })
+      continue
     }
 
     // Broadcast error events immediately
@@ -742,19 +761,70 @@ const projectsManager = new ProjectsManager()
 /** Active voice transcription sessions (WebSocket client → Deepgram connection) */
 const voiceSessions = new Map<WebSocket, LiveClient>()
 
-/** Message queue for batching inter-instance messages */
-interface QueuedMessage {
-  sourceName: string
-  message: string
-  event: InterInstanceMessageEvent
+/** Unified input queue for batching both inter-zone messages and user prompts */
+interface QueuedInput {
+  type: 'message' | 'prompt'
+  content: string
+  queuedAt: number
+  // For messages:
+  sourceName?: string
+  event?: InterInstanceMessageEvent
+  // For prompts:
+  promptId?: string
 }
-const messageQueue = new Map<string, QueuedMessage[]>()  // targetSessionId → messages
-const messageQueueTimers = new Map<string, NodeJS.Timeout>()  // targetSessionId → timer
-const MESSAGE_BATCH_DELAY = 1000  // ms to wait after last message before delivering batch
-const MESSAGE_BATCH_MAX = 10  // max messages before immediate flush (prevents inundation)
+const inputQueue = new Map<string, QueuedInput[]>()  // targetSessionId → inputs
+const inputQueueTimers = new Map<string, NodeJS.Timeout>()  // targetSessionId → timer
+const INPUT_BATCH_DELAY = 1000  // ms to wait after last input before delivering batch
+const INPUT_BATCH_MAX = 10  // max inputs before immediate flush (prevents inundation)
 
 /**
- * Queue a message for delivery (batches messages to same recipient)
+ * Queue an input for delivery (batches both messages and prompts to same recipient)
+ */
+function queueInput(targetSession: ManagedSession, input: QueuedInput): void {
+  const targetId = targetSession.id
+
+  // Add to queue
+  if (!inputQueue.has(targetId)) {
+    inputQueue.set(targetId, [])
+  }
+  inputQueue.get(targetId)!.push(input)
+
+  const inputType = input.type === 'message' ? 'message' : 'prompt'
+
+  // If target is working/waiting, just stack - they'll deliver when idle
+  if (targetSession.status === 'working' || targetSession.status === 'waiting') {
+    // Clear any existing timer - we're in "wait for idle" mode
+    if (inputQueueTimers.has(targetId)) {
+      clearTimeout(inputQueueTimers.get(targetId)!)
+      inputQueueTimers.delete(targetId)
+    }
+    log(`Queued ${inputType} for busy session "${targetSession.name}" (${inputQueue.get(targetId)!.length} pending)`)
+    return
+  }
+
+  // Target is idle - use timer-based batching
+  // If max batch size reached, flush immediately
+  if (inputQueue.get(targetId)!.length >= INPUT_BATCH_MAX) {
+    if (inputQueueTimers.has(targetId)) {
+      clearTimeout(inputQueueTimers.get(targetId)!)
+      inputQueueTimers.delete(targetId)
+    }
+    flushInputQueue(targetSession)
+    return
+  }
+
+  // Reset/start timer for idle target
+  if (inputQueueTimers.has(targetId)) {
+    clearTimeout(inputQueueTimers.get(targetId)!)
+  }
+
+  inputQueueTimers.set(targetId, setTimeout(() => {
+    flushInputQueue(targetSession)
+  }, INPUT_BATCH_DELAY))
+}
+
+/**
+ * Queue an inter-zone message for delivery
  */
 function queueMessage(
   targetSession: ManagedSession,
@@ -762,101 +832,123 @@ function queueMessage(
   message: string,
   event: InterInstanceMessageEvent
 ): void {
-  const targetId = targetSession.id
-
-  // Add to queue
-  if (!messageQueue.has(targetId)) {
-    messageQueue.set(targetId, [])
-  }
-  messageQueue.get(targetId)!.push({ sourceName, message, event })
-
-  // If target is working, just stack messages - they'll deliver when idle
-  if (targetSession.status === 'working') {
-    // Clear any existing timer - we're in "wait for idle" mode
-    if (messageQueueTimers.has(targetId)) {
-      clearTimeout(messageQueueTimers.get(targetId)!)
-      messageQueueTimers.delete(targetId)
-    }
-    log(`Queued message for working session "${targetSession.name}" (${messageQueue.get(targetId)!.length} pending)`)
-    return
-  }
-
-  // Target is idle - use timer-based batching
-  // If max batch size reached, flush immediately
-  if (messageQueue.get(targetId)!.length >= MESSAGE_BATCH_MAX) {
-    if (messageQueueTimers.has(targetId)) {
-      clearTimeout(messageQueueTimers.get(targetId)!)
-      messageQueueTimers.delete(targetId)
-    }
-    flushMessageQueue(targetSession)
-    return
-  }
-
-  // Reset/start timer for idle target
-  if (messageQueueTimers.has(targetId)) {
-    clearTimeout(messageQueueTimers.get(targetId)!)
-  }
-
-  messageQueueTimers.set(targetId, setTimeout(() => {
-    flushMessageQueue(targetSession)
-  }, MESSAGE_BATCH_DELAY))
+  queueInput(targetSession, {
+    type: 'message',
+    content: message,
+    queuedAt: Date.now(),
+    sourceName,
+    event,
+  })
 }
 
 /**
- * Flush queued messages for a session (deliver as batch)
- * If target is working, defers delivery until session goes idle
- * Respects MESSAGE_BATCH_MAX - remaining messages stay queued for next idle
+ * Queue a user prompt for delivery to a busy session
  */
-async function flushMessageQueue(targetSession: ManagedSession): Promise<void> {
+function queuePrompt(
+  targetSession: ManagedSession,
+  promptId: string,
+  content: string
+): void {
+  queueInput(targetSession, {
+    type: 'prompt',
+    content,
+    queuedAt: Date.now(),
+    promptId,
+  })
+
+  // Broadcast to UI that prompt is queued
+  broadcast({
+    type: 'prompt_queued',
+    payload: {
+      sessionId: targetSession.claudeSessionId || targetSession.id,
+      sessionName: targetSession.name,
+      prompt: { id: promptId, content, queuedAt: Date.now() },
+    }
+  })
+}
+
+/**
+ * Flush queued inputs for a session (deliver as batch)
+ * Handles both inter-zone messages and user prompts in a single batch
+ * If target is working, defers delivery until session goes idle
+ * Respects INPUT_BATCH_MAX - remaining inputs stay queued for next idle
+ */
+async function flushInputQueue(targetSession: ManagedSession): Promise<void> {
   const targetId = targetSession.id
-  const queued = messageQueue.get(targetId)
+  const queued = inputQueue.get(targetId)
 
   if (!queued || queued.length === 0) return
 
-  // If target is busy, don't flush - messages stay queued until idle
-  if (targetSession.status === 'working') {
-    log(`Deferring ${queued.length} message(s) to ${targetSession.name} - session is working`)
-    // Clear the timer but keep the queue - will flush when session goes idle
-    messageQueueTimers.delete(targetId)
+  // If target is busy, don't flush - inputs stay queued until idle
+  if (targetSession.status === 'working' || targetSession.status === 'waiting') {
+    log(`Deferring ${queued.length} input(s) to ${targetSession.name} - session is busy`)
+    inputQueueTimers.delete(targetId)
     return
   }
 
-  // Take up to MESSAGE_BATCH_MAX messages, leave rest in queue
-  const toDeliver = queued.splice(0, MESSAGE_BATCH_MAX)
+  // Take up to INPUT_BATCH_MAX inputs, leave rest in queue
+  const toDeliver = queued.splice(0, INPUT_BATCH_MAX)
   const remaining = queued.length
 
   // Clear timer, update or remove queue
-  messageQueueTimers.delete(targetId)
+  inputQueueTimers.delete(targetId)
   if (remaining === 0) {
-    messageQueue.delete(targetId)
+    inputQueue.delete(targetId)
   }
-  // If messages remain, they'll be flushed on next idle transition
 
-  // Format batch
-  const formattedMessages = toDeliver.map(q =>
-    formatInterInstanceMessage(q.sourceName, q.message)
-  ).join('\n\n')
+  // Format batch - messages get header, prompts stay raw
+  const formattedInputs = toDeliver.map(q => {
+    if (q.type === 'message' && q.sourceName) {
+      return formatInterInstanceMessage(q.sourceName, q.content)
+    }
+    return q.content  // Raw prompt
+  }).join('\n\n')
+
+  const messageCount = toDeliver.filter(q => q.type === 'message').length
+  const promptCount = toDeliver.filter(q => q.type === 'prompt').length
+
+  log(`Flushing ${toDeliver.length} input(s) to ${targetSession.name} (${messageCount} messages, ${promptCount} prompts)`)
 
   try {
-    await sendToTmuxSafe(targetSession.tmuxSession, formattedMessages)
+    await sendToTmuxSafe(targetSession.tmuxSession, formattedInputs)
 
-    // Mark delivered events
+    // Broadcast delivery confirmations
+    const deliveredPromptIds: string[] = []
+
     for (const q of toDeliver) {
-      q.event.delivered = true
-      // Use claudeSessionId so FeedManager filter works correctly
-      q.event.targetSessionId = targetSession.claudeSessionId || targetId
-      broadcast({ type: 'event', payload: q.event })
+      if (q.type === 'message' && q.event) {
+        // Mark message event as delivered (clear queued flag)
+        q.event.queued = false
+        q.event.delivered = true
+        q.event.targetSessionId = targetSession.claudeSessionId || targetId
+        broadcast({ type: 'event', payload: q.event })
+      } else if (q.type === 'prompt' && q.promptId) {
+        deliveredPromptIds.push(q.promptId)
+      }
+    }
+
+    // Broadcast all prompt deliveries in a single message
+    if (deliveredPromptIds.length > 0) {
+      broadcast({
+        type: 'prompts_delivered',
+        payload: {
+          sessionId: targetSession.claudeSessionId || targetSession.id,
+          promptIds: deliveredPromptIds,
+        }
+      })
     }
 
     const remainingMsg = remaining > 0 ? ` (${remaining} still queued)` : ''
-    log(`Batch delivered ${toDeliver.length} message(s) to ${targetSession.name}${remainingMsg}`)
+    log(`Batch delivered ${toDeliver.length} input(s) to ${targetSession.name}${remainingMsg}`)
   } catch (error) {
     const errorMsg = error instanceof Error ? error.message : String(error)
 
-    // Mark failed events
+    // Mark message events as failed
     for (const q of toDeliver) {
-      q.event.deliveryError = errorMsg
-      broadcast({ type: 'event', payload: q.event })
+      if (q.type === 'message' && q.event) {
+        q.event.deliveryError = errorMsg
+        broadcast({ type: 'event', payload: q.event })
+      }
     }
 
     log(`Batch delivery failed to ${targetSession.name}: ${errorMsg}`)
@@ -865,11 +957,14 @@ async function flushMessageQueue(targetSession: ManagedSession): Promise<void> {
 
 /**
  * Called when a session transitions to idle - flush any pending messages
+ * Returns a promise that resolves when all queued prompts are delivered
  */
-function onSessionIdle(session: ManagedSession): void {
-  if (messageQueue.has(session.id) && messageQueue.get(session.id)!.length > 0) {
-    log(`Session "${session.name}" now idle - flushing ${messageQueue.get(session.id)!.length} queued message(s)`)
-    flushMessageQueue(session)
+async function onSessionIdle(session: ManagedSession): Promise<void> {
+  // Flush all queued inputs (messages + prompts) using the unified queue
+  const queued = inputQueue.get(session.id)
+  if (queued && queued.length > 0) {
+    log(`Session "${session.name}" now idle - flushing ${queued.length} queued input(s)`)
+    await flushInputQueue(session)
   }
 }
 
@@ -1024,6 +1119,166 @@ function startTokenPolling(): void {
 }
 
 // ============================================================================
+// Spinner Heartbeat (Activity Indicator)
+// ============================================================================
+
+/** Spinner characters Claude Code cycles through during tool execution */
+const SPINNER_CHARS = ['✶', '✻', '✽', '✷', '✸', '✹', '✺', '◐', '◓', '◑', '◒']
+
+/** Random symbols for heartbeat display - deep Unicode dive */
+const HEARTBEAT_SYMBOLS = [
+  // Geometric shapes
+  '⬡', '⬢', '⎔', '◇', '◆', '◈', '◊', '⬥', '⬦', '⬧', '⬨', '⬩',
+  '○', '●', '◎', '◉', '◐', '◑', '◒', '◓', '◔', '◕',
+  '△', '▲', '▽', '▼', '◁', '◀', '▷', '▶', '◃', '◂', '▹', '▸',
+  '□', '■', '▢', '▣', '▤', '▥', '▦', '▧', '▨', '▩',
+  // Stars and sparkles
+  '✦', '✧', '★', '☆', '✡', '✪', '✫', '✬', '✭', '✮', '✯', '✰',
+  '⁂', '⁑', '⁕', '✱', '✲', '✳', '✴', '✵', '✶', '✷', '✸', '✹',
+  // Mathematical operators
+  '⊕', '⊖', '⊗', '⊘', '⊙', '⊚', '⊛', '⊜', '⊝', '⊞', '⊟', '⊠', '⊡',
+  '∅', '∆', '∇', '∈', '∉', '∊', '∋', '∌', '∍', '∎', '∏', '∐',
+  // Misc symbols
+  '❖', '❥', '❦', '❧', '☀', '☁', '☂', '☃', '☄', '★', '☆', '☇', '☈',
+  '♠', '♡', '♢', '♣', '♤', '♥', '♦', '♧',
+  '☯', '☮', '☭', '☬', '☫', '☪', '☩', '☨',
+  // Arrows and pointers
+  '➤', '➥', '➦', '➧', '➨', '➩', '➪', '➫', '➬', '➭', '➮', '➯',
+  // Dingbats
+  '✁', '✂', '✃', '✄', '✆', '✇', '✈', '✉', '✌', '✍', '✎', '✏',
+  // Box drawing (light)
+  '░', '▒', '▓', '█',
+  // Braille patterns
+  '⠁', '⠂', '⠃', '⠄', '⠅', '⠆', '⠇', '⠈', '⠉', '⠊', '⠋', '⠌',
+  // Musical
+  '♩', '♪', '♫', '♬', '♭', '♮', '♯',
+  // Alchemical
+  '🜁', '🜂', '🜃', '🜄', '🜅', '🜆', '🜇', '🜈', '🜉', '🜊', '🜋', '🜌',
+].join('')
+
+/** State for sessions with active tool execution (between permission_resolved and post_tool_use) */
+interface ActiveToolExecution {
+  sessionId: string       // Claude session ID
+  managedId: string       // Managed session ID (for tmux access)
+  tool: string            // Current tool type
+  lastSpinner: string | null  // Last seen spinner character
+}
+
+/** Map of claudeSessionId -> active execution state */
+const activeToolExecutions = new Map<string, ActiveToolExecution>()
+
+/**
+ * Generate a random 8-character symbol string for heartbeat display
+ */
+function generateHeartbeatString(): string {
+  let result = ''
+  for (let i = 0; i < 8; i++) {
+    result += HEARTBEAT_SYMBOLS[Math.floor(Math.random() * HEARTBEAT_SYMBOLS.length)]
+  }
+  return result
+}
+
+/**
+ * Extract spinner character from tmux output
+ */
+function extractSpinner(output: string): string | null {
+  for (const char of SPINNER_CHARS) {
+    if (output.includes(char)) {
+      return char
+    }
+  }
+  return null
+}
+
+/**
+ * Start tracking active tool execution for a session
+ */
+function startActiveToolTracking(claudeSessionId: string, tool: string): void {
+  // If already tracking this session, don't reset state
+  const existing = activeToolExecutions.get(claudeSessionId)
+  if (existing) {
+    debug(`[Heartbeat] Already tracking ${claudeSessionId}, updating tool to ${tool}`)
+    existing.tool = tool
+    return
+  }
+
+  // Find the managed session for tmux access
+  const managed = [...managedSessions.values()].find(s => s.claudeSessionId === claudeSessionId)
+  if (!managed) {
+    debug(`Cannot start tool tracking: no managed session for ${claudeSessionId}`)
+    return
+  }
+
+  activeToolExecutions.set(claudeSessionId, {
+    sessionId: claudeSessionId,
+    managedId: managed.id,
+    tool,
+    lastSpinner: null,
+  })
+  log(`[Heartbeat] Started tracking ${managed.name} (${tool})`)
+}
+
+/**
+ * Stop tracking active tool execution for a session
+ */
+function stopActiveToolTracking(claudeSessionId: string): void {
+  const execution = activeToolExecutions.get(claudeSessionId)
+  if (execution) {
+    const managed = managedSessions.get(execution.managedId)
+    log(`[Heartbeat] Stopped tracking ${managed?.name || claudeSessionId}`)
+    activeToolExecutions.delete(claudeSessionId)
+  }
+}
+
+/**
+ * Poll a single session for spinner changes
+ */
+function pollSpinnerHeartbeat(execution: ActiveToolExecution): void {
+  const managed = managedSessions.get(execution.managedId)
+  if (!managed || !managed.tmuxSession || managed.status === 'offline') {
+    return
+  }
+
+  if (!/^[a-zA-Z0-9_-]+$/.test(managed.tmuxSession)) return
+
+  execFile('tmux', ['capture-pane', '-t', managed.tmuxSession, '-p', '-S', '-5'],
+    { ...EXEC_OPTIONS, maxBuffer: 1024 * 64 },
+    (error, stdout) => {
+      if (error) return
+
+      const spinner = extractSpinner(stdout)
+      if (spinner && spinner !== execution.lastSpinner) {
+        // Spinner changed! Generate heartbeat and broadcast
+        execution.lastSpinner = spinner
+        const heartbeat = generateHeartbeatString()
+        log(`[Heartbeat] ${managed.name}: ${spinner} -> ${heartbeat}`)
+
+        broadcast({
+          type: 'output_stream',
+          payload: {
+            sessionId: execution.sessionId,
+            lines: [heartbeat],
+            heartbeat: true,  // Flag to identify as heartbeat
+          },
+        } as ServerMessage)
+      }
+    }
+  )
+}
+
+/**
+ * Start the spinner heartbeat polling
+ */
+function startSpinnerHeartbeat(): void {
+  setInterval(() => {
+    for (const execution of activeToolExecutions.values()) {
+      pollSpinnerHeartbeat(execution)
+    }
+  }, 150)  // Poll every 150ms (fast enough to catch spinner changes)
+  log(`Spinner heartbeat started (150ms interval)`)
+}
+
+// ============================================================================
 // Permission Prompt Detection
 // ============================================================================
 
@@ -1117,14 +1372,16 @@ function detectPermissionPrompt(output: string): { tool: string; context: string
   let tool = 'Unknown'
   for (let i = proceedLineIdx; i >= Math.max(0, proceedLineIdx - 20); i--) {
     // Match tool header like "● Bash(rm /tmp/test.txt)" or "· Bash(prompt: ...)"
+    // Also handles MCP tools like "mcp__chrome-devtools__navigate(...)"
     // ● = bullet, ◐ = half-filled circle, · = middle dot (plan mode)
-    const toolMatch = lines[i].match(/[●◐·]\s*(\w+)\s*\(/)
+    // Tool names can contain word chars, hyphens, and double underscores
+    const toolMatch = lines[i].match(/[●◐·]\s*([\w-]+)\s*\(/)
     if (toolMatch) {
       tool = toolMatch[1]
       break
     }
     // Also match standalone tool type like "Bash command" or "Read file"
-    const cmdMatch = lines[i].match(/^\s*(Bash|Read|Write|Edit|Grep|Glob|Task|WebFetch|WebSearch)\s+\w+/i)
+    const cmdMatch = lines[i].match(/^\s*(Bash|Read|Write|Edit|Grep|Glob|Task|WebFetch|WebSearch|mcp[\w-]+)\s+\w+/i)
     if (cmdMatch) {
       tool = cmdMatch[1]
       break
@@ -1230,6 +1487,7 @@ function pollPermissions(sessionId: string, tmuxSession: string): void {
       }
     } else if (!prompt && existing) {
       // Permission prompt was resolved (user responded in terminal or elsewhere)
+      const resolvedTool = existing.tool  // Save tool before deleting
       pendingPermissions.delete(sessionId)
       log(`Permission prompt resolved for session ${sessionId}`)
 
@@ -1239,12 +1497,17 @@ function pollPermissions(sessionId: string, tmuxSession: string): void {
         payload: { sessionId },
       } as ServerMessage)
 
-      // Reset session status
+      // Reset session status and start heartbeat tracking
       const session = managedSessions.get(sessionId)
       if (session && session.status === 'waiting') {
         session.status = 'working'
         session.currentTool = undefined
         broadcastSessions()
+
+        // Start spinner heartbeat tracking for this tool execution
+        if (session.claudeSessionId) {
+          startActiveToolTracking(session.claudeSessionId, resolvedTool)
+        }
       }
     }
   })
@@ -1290,22 +1553,37 @@ function sendPermissionResponse(sessionId: string, optionNumber: string): boolea
     return false
   }
 
+  // Get the tool type before clearing the pending permission
+  const pendingPermission = pendingPermissions.get(sessionId)
+  const resolvedTool = pendingPermission?.tool || 'unknown'
+
+  // Clear the pending permission IMMEDIATELY to prevent duplicate detection
+  // during the next poll cycle (before tmux has processed the keypress)
+  pendingPermissions.delete(sessionId)
+
+  // Broadcast resolution immediately so client hides modal right away
+  broadcast({
+    type: 'permission_resolved',
+    payload: { sessionId },
+  } as ServerMessage)
+
+  // Update session status immediately
+  session.status = 'working'
+  session.currentTool = undefined
+  broadcastSessions()
+
+  // Start spinner heartbeat tracking for this tool execution
+  if (session.claudeSessionId) {
+    startActiveToolTracking(session.claudeSessionId, resolvedTool)
+  }
+
+  log(`Sent permission response to ${session.name}: option ${optionNumber}`)
+
   // Send the option number to tmux - Claude Code expects just the number
   execFile('tmux', ['send-keys', '-t', session.tmuxSession, optionNumber], EXEC_OPTIONS, (error) => {
     if (error) {
       log(`Failed to send permission response: ${error.message}`)
-      return
     }
-
-    log(`Sent permission response to ${session.name}: option ${optionNumber}`)
-
-    // Clear the pending permission
-    pendingPermissions.delete(sessionId)
-
-    // Update session status
-    session.status = 'working'
-    session.currentTool = undefined
-    broadcastSessions()
   })
 
   return true
@@ -1525,18 +1803,27 @@ function deleteSession(id: string): Promise<boolean> {
 
 /**
  * Send a prompt to a specific session
+ * If session is busy (working/waiting), queues the prompt for delivery when idle
  */
-async function sendPromptToSession(id: string, prompt: string): Promise<{ ok: boolean; error?: string }> {
+async function sendPromptToSession(id: string, prompt: string): Promise<{ ok: boolean; error?: string; queued?: boolean; promptId?: string }> {
   const session = managedSessions.get(id)
   if (!session) {
     return { ok: false, error: 'Session not found' }
   }
 
+  // If session is busy, queue the prompt using the unified input queue
+  if (session.status === 'working' || session.status === 'waiting') {
+    const promptId = randomUUID()
+    queuePrompt(session, promptId, prompt)
+    return { ok: true, queued: true, promptId }
+  }
+
+  // Session is idle - send immediately
   try {
     await sendToTmuxSafe(session.tmuxSession, prompt)
     session.lastActivity = Date.now()
     log(`Prompt sent to ${session.name}: ${prompt.slice(0, 50)}...`)
-    return { ok: true }
+    return { ok: true, queued: false }
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error)
     log(`Failed to send prompt to ${session.name}: ${msg}`)
@@ -1545,30 +1832,80 @@ async function sendPromptToSession(id: string, prompt: string): Promise<{ ok: bo
 }
 
 /**
- * Check if tmux sessions are still alive and update status
+ * Check if Claude Code process is running inside a tmux session
+ * Checks both the pane's direct process AND its children (covers both direct and shell-wrapped launches)
  */
-function checkSessionHealth(): void {
-  exec('tmux list-sessions -F "#{session_name}"', EXEC_OPTIONS, (error, stdout) => {
-    if (error) {
-      // tmux might not be running
-      for (const session of managedSessions.values()) {
-        if (session.status !== 'offline') {
-          session.status = 'offline'
-        }
-      }
-      return
+async function isClaudeRunning(tmuxSession: string): Promise<boolean> {
+  try {
+    // Get the pane PID
+    const { stdout: panePidStr } = await execFileWithOutput('tmux', [
+      'list-panes', '-t', tmuxSession, '-F', '#{pane_pid}'
+    ])
+    const panePid = panePidStr.trim()
+    if (!panePid) return false
+
+    // Check 1: Is the pane process itself 'claude'?
+    // This happens when claude is launched directly (not via shell)
+    const { stdout: paneCmd } = await execFileWithOutput('ps', [
+      '-p', panePid, '-o', 'comm='
+    ]).catch(() => ({ stdout: '' }))
+    if (paneCmd.trim().toLowerCase().includes('claude')) {
+      return true
     }
 
+    // Check 2: Is claude a child of the pane process?
+    // This happens when launched via shell (bash -c "claude ...")
+    const { stdout: children } = await execFileWithOutput('pgrep', [
+      '-P', panePid, '-a'
+    ]).catch(() => ({ stdout: '' }))
+    if (children.toLowerCase().includes('claude')) {
+      return true
+    }
+
+    return false
+  } catch {
+    // If we can't determine, assume Claude is running (fail safe)
+    return true
+  }
+}
+
+/**
+ * Check if tmux sessions are still alive and update status
+ * Also detects when Claude Code has exited but tmux is still running
+ */
+async function checkSessionHealth(): Promise<void> {
+  try {
+    const { stdout } = await execFileWithOutput('tmux', ['list-sessions', '-F', '#{session_name}'])
     const activeSessions = new Set(stdout.trim().split('\n'))
     let changed = false
 
     for (const session of managedSessions.values()) {
-      const isAlive = activeSessions.has(session.tmuxSession)
-      const newStatus = isAlive ? (session.status === 'offline' ? 'idle' : session.status) : 'offline'
+      const tmuxAlive = activeSessions.has(session.tmuxSession)
 
-      if (session.status !== newStatus) {
-        session.status = newStatus
-        changed = true
+      if (!tmuxAlive) {
+        // tmux session is gone - mark as offline
+        if (session.status !== 'offline') {
+          session.status = 'offline'
+          changed = true
+        }
+      } else {
+        // tmux is alive - check if Claude is running inside
+        const claudeRunning = await isClaudeRunning(session.tmuxSession)
+
+        if (!claudeRunning) {
+          // tmux alive but Claude exited - mark as stopped
+          if (session.status !== 'stopped' && session.status !== 'offline') {
+            log(`Session "${session.name}" Claude process exited (tmux still running)`)
+            session.status = 'stopped'
+            changed = true
+          }
+        } else {
+          // Claude is running - if was offline/stopped, mark as idle
+          if (session.status === 'offline' || session.status === 'stopped') {
+            session.status = 'idle'
+            changed = true
+          }
+        }
       }
     }
 
@@ -1576,16 +1913,24 @@ function checkSessionHealth(): void {
       broadcastSessions()
       saveSessions() // Persist state changes
     }
-  })
+  } catch {
+    // tmux might not be running - mark all as offline
+    for (const session of managedSessions.values()) {
+      if (session.status !== 'offline') {
+        session.status = 'offline'
+      }
+    }
+  }
 }
 
 /**
  * Check for stale "working" sessions and transition them to idle
  * This is a failsafe for missed stop events
  */
-function checkWorkingTimeout(): void {
+async function checkWorkingTimeout(): Promise<void> {
   const now = Date.now()
   let changed = false
+  const flushPromises: Promise<void>[] = []
 
   for (const session of managedSessions.values()) {
     if (session.status === 'working') {
@@ -1596,10 +1941,13 @@ function checkWorkingTimeout(): void {
         session.currentTool = undefined
         changed = true
         // Flush any queued messages now that session is idle
-        onSessionIdle(session)
+        flushPromises.push(onSessionIdle(session))
       }
     }
   }
+
+  // Wait for all flushes to complete before broadcasting status
+  await Promise.all(flushPromises)
 
   if (changed) {
     broadcastSessions()
@@ -1943,10 +2291,23 @@ function addEvent(event: ClaudeEvent) {
     }
 
     if (bestMatch) {
-      // Don't overwrite if the managed session already has a different Claude session linked
+      // If matched by tmuxSession (definitive), always update the link even if there's
+      // an old claudeSessionId - this handles session restarts where Claude Code gets
+      // a new session ID but it's still the same managed session (same tmux)
       if (bestMatch.claudeSessionId && bestMatch.claudeSessionId !== event.sessionId) {
-        log(`Ignoring auto-link: "${bestMatch.name}" already linked to Claude session ${bestMatch.claudeSessionId.slice(0, 8)}, not ${event.sessionId.slice(0, 8)}`)
-      } else {
+        if (matchMethod === 'tmuxSession') {
+          // Definitive match - clear old link and re-link to new session
+          log(`Re-linking "${bestMatch.name}": Claude session changed from ${bestMatch.claudeSessionId.slice(0, 8)} to ${event.sessionId.slice(0, 8)} (same tmux session)`)
+          // Remove old mapping
+          claudeToManagedMap.delete(bestMatch.claudeSessionId)
+        } else {
+          // Heuristic match (cwd) - don't overwrite, might be wrong
+          log(`Ignoring auto-link: "${bestMatch.name}" already linked to Claude session ${bestMatch.claudeSessionId.slice(0, 8)}, not ${event.sessionId.slice(0, 8)}`)
+          bestMatch = null
+        }
+      }
+
+      if (bestMatch) {
         log(`Auto-linking Claude session ${event.sessionId.slice(0, 8)} to "${bestMatch.name}" (matched by ${matchMethod})`)
         linkClaudeSession(event.sessionId, bestMatch.id)
         bestMatch.claudeSessionId = event.sessionId
@@ -1967,12 +2328,21 @@ function addEvent(event: ClaudeEvent) {
       case 'pre_tool_use':
         managedSession.status = 'working'
         managedSession.currentTool = (event as PreToolUseEvent).tool
+        // Start spinner heartbeat tracking for this tool execution
+        // (works for both permission and non-permission tools)
+        if (event.sessionId) {
+          startActiveToolTracking(event.sessionId, (event as PreToolUseEvent).tool)
+        }
         break
 
       case 'post_tool_use':
         // Tool completed - update activity time but stay "working"
         // (Claude might be using more tools, stop event marks idle)
         managedSession.currentTool = undefined
+        // Stop spinner heartbeat tracking for this tool execution
+        if (event.sessionId) {
+          stopActiveToolTracking(event.sessionId)
+        }
         break
 
       case 'user_prompt_submit':
@@ -1990,12 +2360,16 @@ function addEvent(event: ClaudeEvent) {
 
     // Broadcast and persist if status changed
     if (managedSession.status !== prevStatus) {
-      broadcastSessions()
-      saveSessions()
-
-      // If session just went idle, flush any queued messages
+      // If session just went idle, flush queued prompts BEFORE broadcasting
+      // This ensures clients see all deliveries before the status change
       if (managedSession.status === 'idle') {
-        onSessionIdle(managedSession)
+        onSessionIdle(managedSession).then(() => {
+          broadcastSessions()
+          saveSessions()
+        })
+      } else {
+        broadcastSessions()
+        saveSessions()
       }
     }
 
@@ -2865,6 +3239,229 @@ function handleHttpRequest(req: IncomingMessage, res: ServerResponse) {
       return
     }
 
+    // POST /sessions/:id/restart-with-resume - Restart an active session while preserving context
+    if (req.method === 'POST' && action === 'restart-with-resume') {
+      const session = getSession(sessionId)
+      if (!session) {
+        res.writeHead(404, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, error: 'Session not found' }))
+        return
+      }
+
+      if (!session.claudeSessionId) {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, error: 'Session has no Claude session ID to resume' }))
+        return
+      }
+
+      // Validate tmux session
+      try {
+        validateTmuxSession(session.tmuxSession)
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, error: 'Invalid tmux session name' }))
+        return
+      }
+
+      const oldClaudeSessionId = session.claudeSessionId
+      const cwd = session.cwd || process.cwd()
+      const sessionRef = session // Capture for closures (TypeScript flow analysis)
+
+      // Broadcast initial status
+      const broadcastProgress = (stage: string) => {
+        broadcast({
+          type: 'session_update',
+          payload: { ...session, currentTool: `restart:${stage}` }
+        } as ServerMessage)
+      }
+
+      // Step 1: Save recovery file
+      const recoveryData = {
+        zoneName: session.name,
+        claudeSessionId: oldClaudeSessionId,
+        tmuxSession: session.tmuxSession,
+        cwd,
+        timestamp: Date.now()
+      }
+
+      try {
+        writeFileSync(RESTART_RECOVERY_FILE, JSON.stringify(recoveryData, null, 2))
+        log(`Saved restart recovery file for ${session.name}`)
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, error: `Failed to save recovery file: ${err}` }))
+        return
+      }
+
+      // State machine for restart process
+      type RestartState = 'send_exit' | 'wait_exit_visible' | 'send_exit_enter' | 'wait_bash_prompt' | 'send_resume' | 'wait_resume_visible' | 'send_resume_enter' | 'wait_claude_start' | 'done' | 'failed'
+      let state: RestartState = 'send_exit'
+      let pollCount = 0
+      const maxPolls = 60 // 60 seconds total max
+
+      const claudeCmd = `PATH=${TMUX_CMD_PATH} claude --resume ${oldClaudeSessionId}`
+
+      function cleanupAndFail(error: string) {
+        state = 'failed'
+        log(`Restart failed for ${sessionRef.name}: ${error}`)
+        sessionRef.currentTool = undefined
+        broadcastSessions()
+        res.writeHead(500, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, error }))
+      }
+
+      function capturePaneAndCheck(checkFn: (stdout: string) => boolean, onSuccess: () => void) {
+        execFile('tmux', ['capture-pane', '-t', sessionRef.tmuxSession, '-p', '-S', '-50'], EXEC_OPTIONS, (err, stdout) => {
+          if (err) {
+            cleanupAndFail(`Failed to capture pane: ${err.message}`)
+            return
+          }
+          if (checkFn(stdout)) {
+            onSuccess()
+          }
+          // Otherwise, polling continues
+        })
+      }
+
+      const pollInterval = setInterval(() => {
+        pollCount++
+        if (pollCount > maxPolls) {
+          clearInterval(pollInterval)
+          cleanupAndFail('Timeout during restart process')
+          return
+        }
+        if (state === 'done' || state === 'failed') {
+          clearInterval(pollInterval)
+          return
+        }
+
+        switch (state) {
+          case 'send_exit':
+            broadcastProgress('exiting')
+            execFile('tmux', ['send-keys', '-t', sessionRef.tmuxSession, '-l', '/exit'], EXEC_OPTIONS, (err) => {
+              if (err) log(`Warning: send /exit text failed: ${err.message}`)
+              state = 'wait_exit_visible'
+            })
+            break
+
+          case 'wait_exit_visible':
+            capturePaneAndCheck(
+              (stdout) => stdout.includes('/exit'),
+              () => { state = 'send_exit_enter' }
+            )
+            break
+
+          case 'send_exit_enter':
+            execFile('tmux', ['send-keys', '-t', sessionRef.tmuxSession, 'Enter'], EXEC_OPTIONS, (err) => {
+              if (err) log(`Warning: send Enter failed: ${err.message}`)
+              state = 'wait_bash_prompt'
+              broadcastProgress('waiting')
+            })
+            break
+
+          case 'wait_bash_prompt':
+            capturePaneAndCheck(
+              (stdout) => {
+                const lines = stdout.trim().split('\n')
+                const lastLine = lines[lines.length - 1] || ''
+                // Look for bash prompt at end of output (user@host:path$ pattern)
+                // Must be actual bash prompt, not Claude UI
+                return /[@:][^\n]*\$\s*$/.test(lastLine) && !lastLine.includes('❯')
+              },
+              () => {
+                // Clear old linking
+                sessionRef.claudeSessionId = undefined
+                sessionRef.currentTool = undefined
+                for (const [claudeId, managedId] of claudeToManagedMap) {
+                  if (managedId === sessionRef.id) {
+                    claudeToManagedMap.delete(claudeId)
+                  }
+                }
+                state = 'send_resume'
+                broadcastProgress('resuming')
+              }
+            )
+            break
+
+          case 'send_resume':
+            execFile('tmux', ['send-keys', '-t', sessionRef.tmuxSession, '-l', claudeCmd], EXEC_OPTIONS, (err) => {
+              if (err) log(`Warning: send resume command failed: ${err.message}`)
+              state = 'wait_resume_visible'
+            })
+            break
+
+          case 'wait_resume_visible':
+            capturePaneAndCheck(
+              (stdout) => stdout.includes('--resume'),
+              () => { state = 'send_resume_enter' }
+            )
+            break
+
+          case 'send_resume_enter':
+            execFile('tmux', ['send-keys', '-t', sessionRef.tmuxSession, 'Enter'], EXEC_OPTIONS, (err) => {
+              if (err) {
+                cleanupAndFail(`Failed to send Enter for resume: ${err.message}`)
+                return
+              }
+              log(`Launched claude --resume ${oldClaudeSessionId.slice(0, 8)} in ${session.name}`)
+              state = 'wait_claude_start'
+            })
+            break
+
+          case 'wait_claude_start':
+            // Check if a claude process is running in the tmux session
+            // This is more reliable than pattern matching pane content
+            execFile('tmux', ['list-panes', '-t', sessionRef.tmuxSession, '-F', '#{pane_pid}'], EXEC_OPTIONS, (err, pidOut) => {
+              if (err) {
+                // If we can't get the pane PID, fall back to pane content check
+                capturePaneAndCheck(
+                  (stdout) => stdout.includes('Resuming conversation'),
+                  () => { proceedToComplete() }
+                )
+                return
+              }
+
+              const panePid = pidOut.trim()
+              // Check if any child of the pane bash is a claude process
+              execFile('pgrep', ['-P', panePid, '-x', 'claude'], EXEC_OPTIONS, (pgrepErr) => {
+                // pgrep returns exit code 1 if no process found, 0 if found
+                if (!pgrepErr) {
+                  // Claude process found!
+                  proceedToComplete()
+                }
+                // Otherwise, keep polling
+              })
+            })
+
+            function proceedToComplete() {
+              state = 'done'
+              clearInterval(pollInterval)
+
+              sessionRef.status = 'idle'
+              sessionRef.lastActivity = Date.now()
+              broadcastSessions()
+              saveSessions()
+
+              // Delete recovery file on success
+              try {
+                if (existsSync(RESTART_RECOVERY_FILE)) {
+                  unlinkSync(RESTART_RECOVERY_FILE)
+                  log(`Deleted restart recovery file`)
+                }
+              } catch (err) {
+                log(`Warning: Failed to delete recovery file: ${err}`)
+              }
+
+              res.writeHead(200, { 'Content-Type': 'application/json' })
+              res.end(JSON.stringify({ ok: true, session: sessionRef, resumedFrom: oldClaudeSessionId }))
+            }
+            break
+        }
+      }, 500) // Poll every 500ms
+
+      return
+    }
+
     // POST /sessions/:id/link - Link Claude session ID to managed session
     if (req.method === 'POST' && action === 'link') {
       collectRequestBody(req).then(body => {
@@ -3292,6 +3889,9 @@ function main() {
 
     // Start permission prompt polling
     startPermissionPolling()
+
+    // Start spinner heartbeat for activity indication
+    startSpinnerHeartbeat()
 
     // Start session health checking (every 5 seconds)
     setInterval(checkSessionHealth, 5000)

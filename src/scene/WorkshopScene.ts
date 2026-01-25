@@ -31,6 +31,7 @@ export interface Station {
   mesh: THREE.Group
   label: string
   contextSprite?: THREE.Sprite
+  outputSprite?: THREE.Sprite  // Second line for streaming output
 }
 
 export type AttentionReason = 'question' | 'finished' | 'error' | null
@@ -51,7 +52,7 @@ export interface Zone {
   attentionTime: number // Time accumulator for attention pulse
   particles: THREE.Points
   particleVelocities: Float32Array
-  status: 'idle' | 'working' | 'waiting' | 'attention' | 'offline'
+  status: 'idle' | 'working' | 'waiting' | 'attention' | 'offline' | 'restarting' | 'stopped'
   // Animation state for enter/exit transitions
   animationState?: 'entering' | 'exiting'
   animationProgress?: number // 0 to 1
@@ -685,6 +686,33 @@ export class WorkshopScene {
     const zone = this.zones.get(sessionId)
     if (!zone) return null
     return this.hexGrid.cartesianToHex(zone.position.x, zone.position.z)
+  }
+
+  /**
+   * Re-key a zone from one session ID to another (used during session restart)
+   * Returns true if successful, false if old zone not found or new key exists
+   */
+  rekeyZone(oldSessionId: string, newSessionId: string): boolean {
+    const zone = this.zones.get(oldSessionId)
+    if (!zone) return false
+    if (this.zones.has(newSessionId)) return false
+
+    // Update zones map
+    this.zones.delete(oldSessionId)
+    this.zones.set(newSessionId, zone)
+
+    // Update hex grid occupancy
+    const hexPos = this.hexGrid.cartesianToHex(zone.position.x, zone.position.z)
+    this.hexGrid.release(oldSessionId)
+    this.hexGrid.occupy(hexPos, newSessionId)
+
+    // Update focused zone if needed
+    if (this.focusedZoneId === oldSessionId) {
+      this.focusedZoneId = newSessionId
+    }
+
+    console.log(`Rekeyed zone from ${oldSessionId.slice(0, 8)} to ${newSessionId.slice(0, 8)}`)
+    return true
   }
 
   /**
@@ -2213,6 +2241,8 @@ export class WorkshopScene {
       waiting: { emissive: 0xfbbf24, intensity: 0.06, ring: 0xfbbf24, ringOpacity: 0.6 },
       attention: { emissive: 0xf87171, intensity: 0.10, ring: 0xf87171, ringOpacity: 0.7 },
       offline: { emissive: 0x404050, intensity: 0.01, ring: 0x404050, ringOpacity: 0.2 },
+      restarting: { emissive: 0x3b82f6, intensity: 0.03, ring: 0x3b82f6, ringOpacity: 0.3 },
+      stopped: { emissive: 0x6b7280, intensity: 0.02, ring: 0x6b7280, ringOpacity: 0.25 },
     }
 
     const colors = statusColors[status]
@@ -2857,6 +2887,14 @@ export class WorkshopScene {
             const pulse = Math.sin(zone.attentionTime * 4) * 0.5 + 0.5
             zone.ring.scale.setScalar(1 + pulse * 0.08)
           }
+        } else if (zone.status === 'restarting') {
+          // Slow breathing pulse for restarting (uses attentionTime for animation state)
+          zone.attentionTime += delta
+          const pulse = Math.sin(zone.attentionTime * 3) * 0.5 + 0.5
+          zone.ring.scale.setScalar(1 + pulse * 0.04)
+          // Also pulse the floor emissive slightly
+          const floorMat = zone.floor.material as THREE.MeshStandardMaterial
+          floorMat.emissiveIntensity = 0.02 + pulse * 0.02
         } else if (zone.pulseIntensity > 0) {
           // Activity pulse (brief)
           zone.pulseIntensity = Math.max(0, zone.pulseIntensity - delta * 0.5)
@@ -3072,14 +3110,49 @@ export class WorkshopScene {
       if (!zone) return
       for (const [type] of zone.stations) {
         this.setStationContext(type, null, sessionId)
+        this.setStationOutput(type, null, sessionId)
       }
     } else {
       // Clear all zones
       for (const [zoneId, zone] of this.zones) {
         for (const [type] of zone.stations) {
           this.setStationContext(type, null, zoneId)
+          this.setStationOutput(type, null, zoneId)
         }
       }
+    }
+  }
+
+  /**
+   * Set streaming output text below the context label
+   */
+  setStationOutput(stationType: StationType, output: string | null, sessionId?: string): void {
+    let stations: Map<StationType, Station>
+    if (sessionId) {
+      const zone = this.zones.get(sessionId)
+      if (!zone) return
+      stations = zone.stations
+    } else {
+      stations = this.stations
+    }
+
+    const station = stations.get(stationType)
+    if (!station) return
+
+    // Remove existing output sprite
+    if (station.outputSprite) {
+      station.mesh.remove(station.outputSprite)
+      station.outputSprite.material.map?.dispose()
+      station.outputSprite.material.dispose()
+      station.outputSprite = undefined
+    }
+
+    // Add new output if provided
+    if (output) {
+      const color = '#67e8f9'  // Cyan for output
+      station.outputSprite = this.createTextSprite(output, color)
+      station.outputSprite.position.set(0, 1.8, 0)  // Below context sprite
+      station.mesh.add(station.outputSprite)
     }
   }
 
