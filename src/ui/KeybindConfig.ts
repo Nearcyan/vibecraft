@@ -149,13 +149,20 @@ class KeybindManager {
     const eventKey = event.key.length === 1 ? event.key.toLowerCase() : event.key
     const bindingKey = binding.key.length === 1 ? binding.key.toLowerCase() : binding.key
 
-    if (eventKey !== bindingKey) return false
+    // For Alt modifier on Mac, Option+key produces special characters (e.g., Option+N = ˜)
+    // So we also check e.code (physical key) when Alt is pressed
+    const keyMatches = eventKey === bindingKey
+    const codeMatches = binding.key.length === 1 &&
+      event.code === `Key${binding.key.toUpperCase()}`
+
+    if (!keyMatches && !codeMatches) return false
 
     // Check modifier
     switch (binding.modifier) {
       case 'ctrl':
         return event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey
       case 'alt':
+        // For alt modifier, accept code match (Mac compatibility)
         return event.altKey && !event.ctrlKey && !event.shiftKey && !event.metaKey
       case 'shift':
         return event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey

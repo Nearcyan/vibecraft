@@ -233,8 +233,8 @@ export function setupKeyboardShortcuts(ctx: KeyboardShortcutContext): void {
       return
     }
 
-    // Alt+N for new session
-    if (e.altKey && (e.key === 'n' || e.key === 'N')) {
+    // Alt+N for new session (use e.code for Mac compatibility - Option+N produces ˜)
+    if (e.altKey && e.code === 'KeyN') {
       e.preventDefault()
       // Open the modal
       const modal = document.getElementById('new-session-modal')
@@ -246,8 +246,8 @@ export function setupKeyboardShortcuts(ctx: KeyboardShortcutContext): void {
       return
     }
 
-    // Alt+E to expand most recent "show more" in feed
-    if (e.altKey && (e.key === 'e' || e.key === 'E')) {
+    // Alt+E to expand most recent "show more" in feed (use e.code for Mac compatibility)
+    if (e.altKey && e.code === 'KeyE') {
       e.preventDefault()
       const showMoreElements = document.querySelectorAll('.show-more')
       if (showMoreElements.length > 0) {
@@ -255,6 +255,13 @@ export function setupKeyboardShortcuts(ctx: KeyboardShortcutContext): void {
         const lastShowMore = showMoreElements[showMoreElements.length - 1] as HTMLElement
         lastShowMore.click()
       }
+      return
+    }
+
+    // Alt+A to go to next session needing attention (use e.code for Mac compatibility)
+    if (e.altKey && e.code === 'KeyA') {
+      e.preventDefault()
+      ctx.onGoToNextAttention()
       return
     }
 
@@ -280,8 +287,8 @@ export function setupKeyboardShortcuts(ctx: KeyboardShortcutContext): void {
       return
     }
 
-    // Alt+D for dev panel toggle (animation testing)
-    if (e.altKey && (e.key === 'd' || e.key === 'D')) {
+    // Alt+D for dev panel toggle (animation testing) (use e.code for Mac compatibility)
+    if (e.altKey && e.code === 'KeyD') {
       e.preventDefault()
       const devPanel = document.getElementById('dev-panel')
       if (devPanel) {
