@@ -6,6 +6,9 @@
  */
 
 export const DEFAULTS = {
+  /** WebSocket/API server host (127.0.0.1 = localhost only, 0.0.0.0 = all interfaces) */
+  SERVER_HOST: '127.0.0.1',
+
   /** WebSocket/API server port */
   SERVER_PORT: 4003,
 
