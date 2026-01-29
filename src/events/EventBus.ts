@@ -20,9 +20,14 @@ import type {
   ClaudeEvent,
   PreToolUseEvent,
   PostToolUseEvent,
+  PostToolUseFailureEvent,
   StopEvent,
+  SubagentStartEvent,
+  SubagentStopEvent,
   UserPromptSubmitEvent,
   InterInstanceMessageEvent,
+  PreCompactEvent,
+  SessionStartEvent,
 } from '../../shared/types'
 import type { WorkshopScene } from '../scene/WorkshopScene'
 import type { FeedManager } from '../ui/FeedManager'
@@ -74,9 +79,13 @@ export interface SessionContext {
 export interface EventTypeMap {
   'pre_tool_use': PreToolUseEvent
   'post_tool_use': PostToolUseEvent
+  'post_tool_use_failure': PostToolUseFailureEvent
   'stop': StopEvent
+  'subagent_start': SubagentStartEvent
+  'subagent_stop': SubagentStopEvent
   'user_prompt_submit': UserPromptSubmitEvent
-  'session_start': ClaudeEvent
+  'session_start': SessionStartEvent
+  'pre_compact': PreCompactEvent
   'notification': ClaudeEvent
   'inter_instance_message': InterInstanceMessageEvent
 }

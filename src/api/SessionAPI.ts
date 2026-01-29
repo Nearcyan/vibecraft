@@ -8,7 +8,6 @@
 import type { ManagedSession } from '../../shared/types'
 
 export interface SessionFlags {
-  continue?: boolean
   skipPermissions?: boolean
   chrome?: boolean
 }
@@ -117,21 +116,6 @@ export function createSessionAPI(apiUrl: string) {
         return await response.json()
       } catch (e) {
         console.error('Error deleting session:', e)
-        return { ok: false, error: 'Network error' }
-      }
-    },
-
-    /**
-     * Restart an offline session
-     */
-    async restartSession(sessionId: string): Promise<SimpleResponse> {
-      try {
-        const response = await fetch(`${apiUrl}/sessions/${sessionId}/restart`, {
-          method: 'POST',
-        })
-        return await response.json()
-      } catch (e) {
-        console.error('Error restarting session:', e)
         return { ok: false, error: 'Network error' }
       }
     },

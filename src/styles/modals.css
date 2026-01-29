@@ -311,6 +311,30 @@
   border-color: rgba(255, 255, 255, 0.25);
 }
 
+.settings-action-btn-danger {
+  background: rgba(220, 38, 38, 0.15);
+  border-color: rgba(220, 38, 38, 0.4);
+  color: #fca5a5;
+}
+
+.settings-action-btn-danger:hover {
+  background: rgba(220, 38, 38, 0.25);
+  border-color: rgba(220, 38, 38, 0.6);
+  color: #fecaca;
+}
+
+.settings-action-btn-warning {
+  background: rgba(251, 191, 36, 0.15);
+  border-color: rgba(251, 191, 36, 0.4);
+  color: #fbbf24;
+}
+
+.settings-action-btn-warning:hover {
+  background: rgba(251, 191, 36, 0.25);
+  border-color: rgba(251, 191, 36, 0.6);
+  color: #fcd34d;
+}
+
 /* Settings port input */
 .settings-port-row {
   display: flex;
@@ -814,6 +838,19 @@
   margin-bottom: 8px;
 }
 
+/* Zone identification in permission modal */
+.permission-zone {
+  display: inline-block;
+  background: rgba(34, 211, 238, 0.2);
+  color: #22d3ee;
+  padding: 4px 10px;
+  border-radius: 12px;
+  font-size: 11px;
+  font-weight: 600;
+  margin-left: 8px;
+  margin-bottom: 8px;
+}
+
 .permission-tool {
   color: #a78bfa;
   font-family: monospace;
@@ -927,6 +964,97 @@
 .permission-btn[data-option="5"] .permission-btn-num,
 .permission-btn[data-option="6"] .permission-btn-num {
   background: rgba(156, 163, 175, 0.3);
+}
+
+/* Permission Corrective Input (shown after denial) */
+.permission-corrective {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.permission-corrective.hidden {
+  display: none;
+}
+
+.corrective-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.corrective-label {
+  display: inline-block;
+  background: rgba(239, 68, 68, 0.2);
+  color: #ef4444;
+  padding: 4px 10px;
+  border-radius: 12px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.corrective-status {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.5);
+}
+
+.corrective-status.ready {
+  color: #4ade80;
+}
+
+.corrective-prompt {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+#corrective-input {
+  width: 100%;
+  background: rgba(0, 0, 0, 0.4);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 8px;
+  padding: 12px;
+  font-size: 13px;
+  font-family: inherit;
+  color: #fff;
+  resize: vertical;
+  min-height: 60px;
+  transition: border-color 0.15s;
+}
+
+#corrective-input:focus {
+  outline: none;
+  border-color: rgba(167, 139, 250, 0.5);
+}
+
+#corrective-input::placeholder {
+  color: rgba(255, 255, 255, 0.3);
+}
+
+.corrective-send-btn {
+  align-self: flex-end;
+  padding: 10px 24px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  background: rgba(74, 222, 128, 0.2);
+  color: #4ade80;
+  border: 1px solid rgba(74, 222, 128, 0.4);
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.corrective-send-btn:hover:not(:disabled) {
+  background: rgba(74, 222, 128, 0.3);
+  border-color: rgba(74, 222, 128, 0.6);
+}
+
+.corrective-send-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 /* Restart Confirm Modal */

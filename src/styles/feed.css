@@ -121,13 +121,23 @@
   color: #4ade80;
 }
 
-/* Activity feed wrapper (for positioning scroll button) */
+/* Activity feed wrapper */
 #activity-feed-wrapper {
   flex: 1;
   position: relative;
   overflow: hidden;
   display: flex;
+  flex-direction: row;  /* Zone panel + feed side by side */
+}
+
+/* Feed content container (holds feed + scroll button) */
+#feed-content {
+  flex: 1;
+  position: relative;
+  display: flex;
   flex-direction: column;
+  overflow: hidden;
+  min-width: 0;  /* Allow shrinking */
 }
 
 /* Activity feed scroll area */
@@ -527,6 +537,30 @@
   font-size: 12px;
 }
 
+/* System error messages (@System redirected to @Vibecraft) */
+.feed-item.inter-instance-message.message-system-error {
+  background: linear-gradient(135deg, rgba(239, 68, 68, 0.15), rgba(127, 29, 29, 0.1));
+  border-color: rgba(239, 68, 68, 0.4);
+  border-left: 3px solid #ef4444;
+}
+
+.feed-item.inter-instance-message.message-system-error .feed-item-title {
+  color: #f87171;
+}
+
+.feed-item.inter-instance-message.message-system-error .system-error-preamble {
+  color: #fca5a5;
+  font-size: 13px;
+  margin-bottom: 8px;
+}
+
+.feed-item.inter-instance-message.message-system-error .system-error-body {
+  background: rgba(0, 0, 0, 0.2);
+  padding: 8px;
+  border-radius: 4px;
+  border-left: 2px solid rgba(239, 68, 68, 0.5);
+}
+
 /* Queued inter-zone messages (target is busy) */
 .feed-item.inter-instance-message.message-queued {
   background: rgba(251, 191, 36, 0.12);
@@ -538,8 +572,37 @@
   animation: pulse-queue 2s ease-in-out infinite;
 }
 
-/* Messages TO operator (@Vibecraft) - high contrast, pulsing */
-.feed-item.inter-instance-message.message-to-operator {
+/* Reply button - hidden by default, shown in @Vibecraft tab */
+.message-reply-btn {
+  display: none;
+  padding: 4px 8px;
+  font-size: 14px;
+  background: rgba(251, 191, 36, 0.2);
+  border: 1px solid rgba(251, 191, 36, 0.4);
+  border-radius: 4px;
+  color: #fcd34d;
+  cursor: pointer;
+  transition: all 0.15s;
+  margin-left: auto;
+}
+
+/* Show reply button only in @Vibecraft tab */
+.viewing-vibecraft .message-reply-btn {
+  display: inline-block;
+}
+
+.message-reply-btn:hover {
+  background: rgba(251, 191, 36, 0.35);
+  border-color: rgba(251, 191, 36, 0.6);
+  transform: scale(1.05);
+}
+
+.message-reply-btn:active {
+  transform: scale(0.95);
+}
+
+/* Messages TO vibecraft - gold styling only in @Vibecraft tab */
+.viewing-vibecraft .feed-item.inter-instance-message.message-to-vibecraft {
   background: linear-gradient(135deg, rgba(251, 191, 36, 0.2), rgba(245, 158, 11, 0.15));
   border-color: rgba(251, 191, 36, 0.5);
   border-left: 4px solid #fbbf24;
@@ -547,13 +610,46 @@
   animation: operator-pulse 2s ease-in-out infinite;
 }
 
-.feed-item.inter-instance-message.message-to-operator .feed-item-title {
+.viewing-vibecraft .feed-item.inter-instance-message.message-to-vibecraft .feed-item-title {
   color: #fcd34d;
   font-weight: 600;
 }
 
-.feed-item.inter-instance-message.message-to-operator .feed-item-icon {
+.viewing-vibecraft .feed-item.inter-instance-message.message-to-vibecraft .feed-item-icon {
   background: rgba(251, 191, 36, 0.3);
+}
+
+/* Messages FROM vibecraft - cyan styling only in @Vibecraft tab */
+.viewing-vibecraft .feed-item.inter-instance-message.message-from-vibecraft {
+  background: linear-gradient(135deg, rgba(34, 211, 238, 0.15), rgba(6, 182, 212, 0.1));
+  border-color: rgba(34, 211, 238, 0.4);
+  border-left: 4px solid #22d3ee;
+}
+
+.viewing-vibecraft .feed-item.inter-instance-message.message-from-vibecraft .feed-item-title {
+  color: #67e8f9;
+  font-weight: 600;
+}
+
+.viewing-vibecraft .feed-item.inter-instance-message.message-from-vibecraft .feed-item-icon {
+  background: rgba(34, 211, 238, 0.3);
+}
+
+/* Replied message state - dimmed */
+.feed-item.inter-instance-message.message-to-vibecraft.replied {
+  opacity: 0.6;
+  animation: none;
+  box-shadow: none;
+}
+
+.feed-item.inter-instance-message.message-to-vibecraft.replied .message-reply-btn {
+  background: rgba(74, 222, 128, 0.2);
+  border-color: rgba(74, 222, 128, 0.4);
+  color: #4ade80;
+}
+
+.feed-item.inter-instance-message.message-to-vibecraft.replied .message-reply-btn::after {
+  content: ' ✓';
 }
 
 @keyframes operator-pulse {
@@ -563,22 +659,6 @@
   50% {
     box-shadow: 0 0 16px rgba(251, 191, 36, 0.4);
   }
-}
-
-/* Messages FROM operator (Vibecraft → zone) */
-.feed-item.inter-instance-message.message-from-operator {
-  background: linear-gradient(135deg, rgba(34, 211, 238, 0.15), rgba(6, 182, 212, 0.1));
-  border-color: rgba(34, 211, 238, 0.4);
-  border-left: 4px solid #22d3ee;
-}
-
-.feed-item.inter-instance-message.message-from-operator .feed-item-title {
-  color: #67e8f9;
-  font-weight: 600;
-}
-
-.feed-item.inter-instance-message.message-from-operator .feed-item-icon {
-  background: rgba(34, 211, 238, 0.3);
 }
 
 /* Thinking indicator */

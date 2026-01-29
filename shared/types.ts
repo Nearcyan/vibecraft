@@ -14,7 +14,9 @@
 export type HookEventType =
   | 'pre_tool_use'
   | 'post_tool_use'
+  | 'post_tool_use_failure'
   | 'stop'
+  | 'subagent_start'
   | 'subagent_stop'
   | 'session_start'
   | 'session_end'
@@ -22,6 +24,7 @@ export type HookEventType =
   | 'notification'
   | 'pre_compact'
   | 'inter_instance_message'
+  | 'permission_request'
 
 export type ToolName =
   | 'Read'
@@ -81,6 +84,15 @@ export interface PostToolUseEvent extends BaseEvent {
   duration?: number
 }
 
+export interface PostToolUseFailureEvent extends BaseEvent {
+  type: 'post_tool_use_failure'
+  tool: ToolName
+  toolInput: Record<string, unknown>
+  toolUseId: string
+  /** Error message from the failed tool */
+  error?: string
+}
+
 // ============================================================================
 // Lifecycle Events
 // ============================================================================
@@ -90,6 +102,18 @@ export interface StopEvent extends BaseEvent {
   stopHookActive: boolean
   /** Claude's text response (extracted from transcript) */
   response?: string
+  /** Whether the response contains @mentions (addressed to someone) */
+  hasAddressedResponse?: boolean
+}
+
+export interface SubagentStartEvent extends BaseEvent {
+  type: 'subagent_start'
+  /** The subagent type (e.g., "Bash", "Explore", "Plan") */
+  subagentType: string
+  /** Tool use ID for correlation with SubagentStop */
+  toolUseId: string
+  /** Description of what the subagent will do */
+  description?: string
 }
 
 export interface SubagentStopEvent extends BaseEvent {
@@ -133,6 +157,34 @@ export interface PreCompactEvent extends BaseEvent {
 }
 
 // ============================================================================
+// Permission Request (from PermissionRequest hook)
+// ============================================================================
+
+export interface PermissionRequestEvent extends BaseEvent {
+  type: 'permission_request'
+  /** Tool requesting permission */
+  tool: ToolName
+  /** Tool input parameters */
+  toolInput: Record<string, unknown>
+  /** Tool use ID for tracking */
+  toolUseId: string
+  /** Permission mode (default, plan, acceptEdits, etc.) */
+  permissionMode: string
+  /** Request ID for correlating response */
+  requestId: string
+}
+
+/** Response to a permission request (returned by hook to Claude) */
+export interface PermissionResponse {
+  /** Allow or deny the tool */
+  behavior: 'allow' | 'deny'
+  /** Optional modified input (allows changing tool parameters) */
+  updatedInput?: Record<string, unknown>
+  /** Optional reason for the decision */
+  reason?: string
+}
+
+// ============================================================================
 // Inter-Instance Messaging
 // ============================================================================
 
@@ -154,6 +206,8 @@ export interface InterInstanceMessageEvent extends BaseEvent {
   delivered: boolean
   /** Error message if delivery failed */
   deliveryError?: string
+  /** Whether this is a system error (message sent to @System, routed to @Vibecraft) */
+  isSystemError?: boolean
 }
 
 // ============================================================================
@@ -163,7 +217,9 @@ export interface InterInstanceMessageEvent extends BaseEvent {
 export type ClaudeEvent =
   | PreToolUseEvent
   | PostToolUseEvent
+  | PostToolUseFailureEvent
   | StopEvent
+  | SubagentStartEvent
   | SubagentStopEvent
   | SessionStartEvent
   | SessionEndEvent
@@ -171,6 +227,7 @@ export type ClaudeEvent =
   | NotificationEvent
   | PreCompactEvent
   | InterInstanceMessageEvent
+  | PermissionRequestEvent
 
 // ============================================================================
 // WebSocket Messages
@@ -195,12 +252,15 @@ export type ServerMessage =
   | { type: 'history'; payload: ClaudeEvent[] }
   | { type: 'connected'; payload: { sessionId: string } }
   | { type: 'error'; payload: { message: string } }
-  | { type: 'tokens'; payload: { session: string; current: number; cumulative: number } }
+  | { type: 'tokens'; payload: { session: string; current: number; cumulative: number; total: number } }
+  | { type: 'tokens_reset'; payload: Record<string, never> }
   | { type: 'sessions'; payload: ManagedSession[] }
   | { type: 'session_update'; payload: ManagedSession }
   | { type: 'permission_prompt'; payload: { sessionId: string; tool: string; context: string; options: PermissionOption[] } }
   | { type: 'permission_resolved'; payload: { sessionId: string } }
+  | { type: 'permission_request'; payload: PermissionRequestEvent }
   | { type: 'text_tiles'; payload: TextTile[] }
+  | { type: 'server_status'; payload: { status: 'shutting_down' | 'shutdown_complete' } }
   | { type: 'output_stream'; payload: { sessionId: string; lines: string[] } }
   | { type: 'prompt_queued'; payload: { sessionId: string; sessionName: string; prompt: QueuedPromptInfo } }
   | { type: 'prompt_delivered'; payload: { sessionId: string; promptId: string } }
@@ -336,8 +396,11 @@ export interface ManagedSession {
   }
   /** Whether this session is awaiting its Vibecraft induction message */
   awaitingInduction?: boolean
-  /** Length of assistantText already processed for @mentions (runtime only, prevents duplicates) */
-  lastProcessedTextLength?: number
+  /** Session creation flags (for restart consistency) */
+  flags?: {
+    skipPermissions?: boolean
+    chrome?: boolean
+  }
 }
 
 /** Git repository status */
@@ -396,9 +459,8 @@ export interface CreateSessionRequest {
   cwd?: string
   /** Claude command flags */
   flags?: {
-    continue?: boolean        // -c (continue last conversation)
     skipPermissions?: boolean  // --dangerously-skip-permissions
-    chrome?: boolean        // --chrome
+    chrome?: boolean           // --chrome
   }
 }
 

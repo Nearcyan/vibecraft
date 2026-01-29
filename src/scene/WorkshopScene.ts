@@ -12,6 +12,8 @@ import { HexGrid } from '../utils/HexGrid'
 import { soundManager } from '../audio'
 import { ZoneNotifications, type NotificationOptions } from './ZoneNotifications'
 import { StationPanels } from './StationPanels'
+import { SubagentOrbs } from './SubagentOrbs'
+import { ToolFailureEmotes } from './ToolFailureEmotes'
 import { drawMode } from '../ui/DrawMode'
 import {
   addBookshelfDetails,
@@ -184,6 +186,12 @@ export class WorkshopScene {
   // Station info panels
   public stationPanels: StationPanels
 
+  // Subagent orbs (glowing orbs above stations)
+  public subagentOrbs: SubagentOrbs
+
+  // Tool failure emotes (escalating error indicators)
+  public toolFailureEmotes: ToolFailureEmotes
+
   // Ambient floating particles
   private ambientParticles: THREE.Points | null = null
   private ambientParticleData: Array<{
@@ -298,6 +306,12 @@ export class WorkshopScene {
 
     // Initialize station panels
     this.stationPanels = new StationPanels(this.scene)
+
+    // Initialize subagent orbs
+    this.subagentOrbs = new SubagentOrbs(this.scene)
+
+    // Initialize tool failure emotes
+    this.toolFailureEmotes = new ToolFailureEmotes(this.scene)
 
     // Handle resize
     window.addEventListener('resize', this.handleResize)
@@ -749,6 +763,12 @@ export class WorkshopScene {
     // Remove station panels
     this.stationPanels.removePanelsForZone(sessionId)
 
+    // Remove subagent orbs
+    this.subagentOrbs.removeForZone(sessionId)
+
+    // Remove tool failure emotes
+    this.toolFailureEmotes.clearForZone(sessionId)
+
     // Remove from scene
     this.scene.remove(zone.group)
 
@@ -986,6 +1006,15 @@ export class WorkshopScene {
 
       // Update stored position
       zone.position.set(x, 0, z)
+
+      // Update station world positions (for Claude avatar movement)
+      this.updateStationPositions(sessionId)
+
+      // Update station panels, notifications, orbs, and emotes positions
+      this.stationPanels.updateZonePosition(sessionId, zone.position)
+      this.zoneNotifications.updateZonePosition(sessionId, zone.position)
+      this.subagentOrbs.updateZonePosition(sessionId, zone.position)
+      this.toolFailureEmotes.updateZonePosition(sessionId, zone.position)
     }
 
     // Expand/contract grid if zone moved near/away from edge
@@ -1712,17 +1741,8 @@ export class WorkshopScene {
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
 
-    // Truncate if needed
-    let displayText = text
-    const maxWidth = width - 80
-    let textWidth = ctx.measureText(displayText).width
-    if (textWidth > maxWidth) {
-      while (textWidth > maxWidth && displayText.length > 3) {
-        displayText = displayText.slice(0, -1)
-        textWidth = ctx.measureText(displayText + '…').width
-      }
-      displayText += '…'
-    }
+    // Display full text without truncation
+    const displayText = text
 
     // Build full label with keybind
     const fullText = keybind ? `${keybind}  ${displayText}` : displayText
@@ -1779,11 +1799,22 @@ export class WorkshopScene {
     const zone = this.zones.get(sessionId)
     if (!zone || !zone.label) return
 
+    // Measure text to determine canvas width needed
+    const measureCanvas = document.createElement('canvas')
+    const measureCtx = measureCanvas.getContext('2d')!
+    measureCtx.font = '600 36px system-ui, -apple-system, sans-serif'
+    const fullText = keybind ? `${keybind}  ${newLabel}` : newLabel
+    const textWidth = measureCtx.measureText(fullText).width
+
+    // Canvas width: text width + padding (minimum 512 for short names)
+    const canvasWidth = Math.max(512, textWidth + 100)
+    const canvasHeight = 96
+
     // Redraw the label with new text using shared drawing function
     const canvas = document.createElement('canvas')
     const ctx = canvas.getContext('2d')!
-    canvas.width = 512
-    canvas.height = 96
+    canvas.width = canvasWidth
+    canvas.height = canvasHeight
 
     this.drawLabelShape(ctx, canvas.width, canvas.height, zone.color, newLabel, keybind)
 
@@ -1797,6 +1828,10 @@ export class WorkshopScene {
     texture.magFilter = THREE.LinearFilter
     material.map = texture
     material.needsUpdate = true
+
+    // Scale sprite width proportionally to canvas width (base: 512px = 5 units)
+    const spriteWidth = (canvasWidth / 512) * 5
+    zone.label.scale.set(spriteWidth, 1.2, 1)
   }
 
   // ============================================================================
@@ -2957,6 +2992,12 @@ export class WorkshopScene {
       // Update station panels
       this.stationPanels.update()
 
+      // Update subagent orbs (glow pulse animation)
+      this.subagentOrbs.update(delta)
+
+      // Update tool failure emotes (shake animation)
+      this.toolFailureEmotes.update(delta)
+
       // Render
       this.renderer.render(this.scene, this.camera)
     }
@@ -3836,6 +3877,10 @@ export class WorkshopScene {
     this.clearAllPaintedHexes()
     // Clean up zone notifications (new system)
     this.zoneNotifications.dispose()
+    // Clean up subagent orbs
+    this.subagentOrbs.dispose()
+    // Clean up tool failure emotes
+    this.toolFailureEmotes.dispose()
     // Clean up notifications (legacy)
     for (const notif of this.notifications) {
       this.scene.remove(notif.sprite)

@@ -2,14 +2,16 @@
  * EventClient - WebSocket client for receiving Claude Code events
  */
 
-import type { ClaudeEvent, ServerMessage, ClientMessage, ManagedSession } from '../../shared/types'
+import type { ClaudeEvent, ServerMessage, ClientMessage, ManagedSession, PermissionRequestEvent } from '../../shared/types'
 
 export type EventHandler = (event: ClaudeEvent) => void
 export type HistoryHandler = (events: ClaudeEvent[]) => void
 export type ConnectionHandler = (connected: boolean) => void
-export type TokensHandler = (data: { session: string; current: number; cumulative: number }) => void
+export type TokensHandler = (data: { session: string; current: number; cumulative: number; total: number }) => void
+export type TokensResetHandler = () => void
 export type SessionsHandler = (sessions: ManagedSession[]) => void
 export type SessionUpdateHandler = (session: ManagedSession) => void
+export type PermissionRequestHandler = (event: PermissionRequestEvent) => void
 export type RawMessageHandler = (data: { type: string; payload?: unknown }) => void
 
 export interface EventClientOptions {
@@ -26,8 +28,10 @@ export class EventClient {
   private historyHandlers: Set<HistoryHandler> = new Set()
   private connectionHandlers: Set<ConnectionHandler> = new Set()
   private tokensHandlers: Set<TokensHandler> = new Set()
+  private tokensResetHandlers: Set<TokensResetHandler> = new Set()
   private sessionsHandlers: Set<SessionsHandler> = new Set()
   private sessionUpdateHandlers: Set<SessionUpdateHandler> = new Set()
+  private permissionRequestHandlers: Set<PermissionRequestHandler> = new Set()
   private rawMessageHandlers: Set<RawMessageHandler> = new Set()
   private reconnectAttempts = 0
   private reconnectTimeout: number | null = null
@@ -170,6 +174,11 @@ export class EventClient {
         this.notifyTokensHandlers(message.payload)
         break
 
+      case 'tokens_reset':
+        this.log('Tokens reset')
+        this.notifyTokensResetHandlers()
+        break
+
       case 'sessions':
         this.log(`Received ${message.payload.length} sessions`)
         this.notifySessionsHandlers(message.payload)
@@ -178,6 +187,11 @@ export class EventClient {
       case 'session_update':
         this.log('Session update:', message.payload.name)
         this.notifySessionUpdateHandlers(message.payload)
+        break
+
+      case 'permission_request':
+        this.log('Permission request:', message.payload.tool)
+        this.notifyPermissionRequestHandlers(message.payload)
         break
 
       default:
@@ -217,6 +231,11 @@ export class EventClient {
     return () => this.tokensHandlers.delete(handler)
   }
 
+  onTokensReset(handler: TokensResetHandler): () => void {
+    this.tokensResetHandlers.add(handler)
+    return () => this.tokensResetHandlers.delete(handler)
+  }
+
   onSessions(handler: SessionsHandler): () => void {
     this.sessionsHandlers.add(handler)
     return () => this.sessionsHandlers.delete(handler)
@@ -225,6 +244,12 @@ export class EventClient {
   onSessionUpdate(handler: SessionUpdateHandler): () => void {
     this.sessionUpdateHandlers.add(handler)
     return () => this.sessionUpdateHandlers.delete(handler)
+  }
+
+  /** Handle hook-based permission requests */
+  onPermissionRequest(handler: PermissionRequestHandler): () => void {
+    this.permissionRequestHandlers.add(handler)
+    return () => this.permissionRequestHandlers.delete(handler)
   }
 
   /** Handle raw messages that aren't standard event types (e.g., voice transcripts) */
@@ -263,12 +288,22 @@ export class EventClient {
     }
   }
 
-  private notifyTokensHandlers(data: { session: string; current: number; cumulative: number }): void {
+  private notifyTokensHandlers(data: { session: string; current: number; cumulative: number; total: number }): void {
     for (const handler of this.tokensHandlers) {
       try {
         handler(data)
       } catch (e) {
         console.error('Tokens handler error:', e)
+      }
+    }
+  }
+
+  private notifyTokensResetHandlers(): void {
+    for (const handler of this.tokensResetHandlers) {
+      try {
+        handler()
+      } catch (e) {
+        console.error('Tokens reset handler error:', e)
       }
     }
   }
@@ -289,6 +324,16 @@ export class EventClient {
         handler(session)
       } catch (e) {
         console.error('Session update handler error:', e)
+      }
+    }
+  }
+
+  private notifyPermissionRequestHandlers(event: PermissionRequestEvent): void {
+    for (const handler of this.permissionRequestHandlers) {
+      try {
+        handler(event)
+      } catch (e) {
+        console.error('Permission request handler error:', e)
       }
     }
   }

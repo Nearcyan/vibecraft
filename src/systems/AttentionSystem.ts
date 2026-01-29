@@ -16,12 +16,18 @@ export interface AttentionCallbacks {
 export class AttentionSystem {
   private queue: string[] = []
   private previousStatus = new Map<string, string>()
+  private addressedResponses = new Map<string, boolean>()  // Track if last response was addressed
   private callbacks: AttentionCallbacks
   private soundEnabled = true
   private notificationsEnabled = true
 
   constructor(callbacks: AttentionCallbacks) {
     this.callbacks = callbacks
+  }
+
+  /** Mark that a session's last response was addressed (had @mentions) */
+  setAddressedResponse(sessionId: string, addressed: boolean): void {
+    this.addressedResponses.set(sessionId, addressed)
   }
 
   /** Get current attention queue */
@@ -100,10 +106,16 @@ export class AttentionSystem {
       const currStatus = session.status
 
       // Detect working → idle transition (needs attention)
+      // Skip if last response was addressed (had @mentions) - zone is communicating properly
       if (prevStatus === 'working' && currStatus === 'idle') {
-        this.add(session.id)
-        this.playNotificationSound()
-        this.showBrowserNotification(session.name)
+        const wasAddressed = this.addressedResponses.get(session.id) ?? false
+        this.addressedResponses.delete(session.id)  // Clear after checking
+
+        if (!wasAddressed) {
+          this.add(session.id)
+          this.playNotificationSound()
+          this.showBrowserNotification(session.name)
+        }
         newlyIdle.push(session)
       }
 

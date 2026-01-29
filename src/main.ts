@@ -54,7 +54,10 @@ import {
 import {
   setupPermissionModal,
   showPermissionModal,
+  showHookPermissionModal,
   hidePermissionModal,
+  resolvePermission,
+  onPermissionResolved,
 } from './ui/PermissionModal'
 import {
   setupRestartConfirmModal,
@@ -134,6 +137,7 @@ interface AppState {
   hasAutoOverviewed: boolean  // Whether we've done initial auto-overview for 2+ sessions
   userChangedCamera: boolean  // Whether user has manually changed camera (to avoid overriding)
   hasInitializedSelection: boolean  // Whether we've done initial session selection
+  sessionTokens: Map<string, { current: number; cumulative: number }>  // Token tracking per tmux session
   voice: VoiceState | null  // Voice input state and controls
   lastPrompts: Map<string, string>  // Last prompt sent per Claude session ID
   promptHistory: string[]  // History of sent prompts for up/down navigation
@@ -164,6 +168,7 @@ const state: AppState = {
   historyIndex: -1,
   historyDraft: '',
   currentTools: new Map(),
+  sessionTokens: new Map(),
 }
 
 // Expose for console testing (can remove in production)
@@ -182,6 +187,25 @@ const pendingZoneTimeouts = new Map<string, ReturnType<typeof setTimeout>>()
 
 // Zone creation timeout in ms
 const ZONE_CREATION_TIMEOUT = 10000
+
+// ============================================================================
+// Token Display Helper
+// ============================================================================
+
+/**
+ * Update the token counter display
+ */
+function updateTokenDisplay(cumulative: number): void {
+  const tokensEl = document.getElementById('stat-tokens')
+  if (tokensEl) {
+    tokensEl.textContent = cumulative.toLocaleString()
+  }
+  const tokenCounter = document.getElementById('token-counter')
+  if (tokenCounter) {
+    tokenCounter.textContent = `⚡ ${formatTokens(cumulative)}`
+    tokenCounter.title = `${cumulative.toLocaleString()} tokens used`
+  }
+}
 
 // ============================================================================
 // Managed Sessions (Orchestration)
@@ -295,41 +319,31 @@ function renderManagedSessions(): void {
         <div class="${detailClass}">${detail}${!needsAttention && session.status !== 'offline' && session.status !== 'stopped' && lastActive ? ` · ${lastActive}` : ''}</div>
         ${truncatedPrompt ? `<div class="session-prompt">💬 ${escapeHtml(truncatedPrompt)}</div>` : ''}
       </div>
-      <div class="session-actions">
-        ${session.status === 'offline' || session.status === 'stopped' ? `<button class="restart-btn" title="Restart session">🔄</button>` : ''}
-        <button class="rename-btn" title="Rename">✏️</button>
-        <button class="delete-btn" title="Delete">🗑️</button>
-      </div>
     `
 
     // Click to select and filter
-    el.addEventListener('click', (e) => {
-      // Ignore if clicking action buttons
-      if ((e.target as HTMLElement).closest('.session-actions')) return
+    el.addEventListener('click', () => {
       selectManagedSession(session.id)
     })
 
-    // Rename button
-    el.querySelector('.rename-btn')?.addEventListener('click', (e) => {
+    // Right-click context menu
+    el.addEventListener('contextmenu', (e) => {
+      e.preventDefault()
       e.stopPropagation()
-      const newName = prompt('Enter new name:', session.name)
-      if (newName && newName !== session.name) {
-        renameManagedSession(session.id, newName)
-      }
-    })
 
-    // Delete button
-    el.querySelector('.delete-btn')?.addEventListener('click', (e) => {
-      e.stopPropagation()
-      if (confirm(`Delete session "${session.name}"?`)) {
-        deleteManagedSession(session.id)
-      }
-    })
-
-    // Restart button (only shown for offline sessions)
-    el.querySelector('.restart-btn')?.addEventListener('click', (e) => {
-      e.stopPropagation()
-      restartManagedSession(session.id, session.name)
+      contextMenu?.show(
+        e.clientX,
+        e.clientY,
+        [
+          { key: 'C', label: 'Command', action: 'command' },
+          { key: 'M', label: 'Message', action: 'message' },
+          { key: 'I', label: 'Info', action: 'info' },
+          { key: 'N', label: 'Rename', action: 'rename' },
+          { key: 'R', label: 'Restart', action: 'restart' },
+          { key: 'D', label: `Dismiss "${session.name}"`, action: 'delete', danger: true },
+        ],
+        { zoneId: session.claudeSessionId, managedSessionId: session.id, sessionName: session.name }
+      )
     })
 
     container.appendChild(el)
@@ -344,6 +358,9 @@ function selectManagedSession(sessionId: string | null): void {
   state.selectedManagedSession = sessionId
   renderManagedSessions()
   // Sound is played in focusSession() when the zone is focused
+
+  // Hide zone address panel (only shown in @Vibecraft view)
+  hideZoneAddressPanel()
 
   // Persist selection to localStorage ('all' means All Sessions view)
   if (sessionId) {
@@ -405,6 +422,9 @@ function selectVibecraftInbox(): void {
     state.scene.setOverviewMode()
   }
 
+  // Show zone address panel for easy addressing
+  showZoneAddressPanel()
+
   // Update prompt target indicator
   const targetEl = document.getElementById('prompt-target')
   if (targetEl) {
@@ -439,11 +459,132 @@ function clearVibecraftUnreadBadge(): void {
   }
 }
 
+// ============================================================================
+// Zone Address Panel
+// ============================================================================
+
+/**
+ * Show the zone address panel (for @Vibecraft inbox)
+ */
+function showZoneAddressPanel(): void {
+  const panel = document.getElementById('zone-address-panel')
+  if (panel) {
+    panel.classList.remove('hidden')
+    updateZoneAddressPanel()
+  }
+}
+
+/**
+ * Hide the zone address panel
+ */
+function hideZoneAddressPanel(): void {
+  const panel = document.getElementById('zone-address-panel')
+  if (panel) {
+    panel.classList.add('hidden')
+  }
+}
+
+/**
+ * Update the zone address panel with current active zones
+ */
+function updateZoneAddressPanel(): void {
+  const list = document.getElementById('zone-address-list')
+  if (!list) return
+
+  // Keep the @all button, remove dynamic items
+  const allButton = list.querySelector('.zone-address-all')
+  list.innerHTML = ''
+  if (allButton) {
+    list.appendChild(allButton)
+  }
+
+  // Add active zones
+  for (const session of state.managedSessions) {
+    if (!session.claudeSessionId) continue  // Only show linked sessions
+
+    const item = document.createElement('button')
+    item.className = 'zone-address-item'
+    item.dataset.address = `@"${session.name}"`
+    item.dataset.sessionId = session.id
+
+    // Status indicator
+    const statusClass = session.status === 'working' ? 'working'
+      : session.status === 'waiting' ? 'waiting'
+      : session.status === 'offline' ? 'offline'
+      : session.status === 'stopped' ? 'stopped'
+      : 'idle'
+
+    item.dataset.tooltip = `@${session.name}`
+    item.innerHTML = `
+      <span class="zone-address-status ${statusClass}"></span>
+      <span class="zone-address-name">@${session.name}</span>
+    `
+
+    item.addEventListener('click', () => {
+      insertAddressIntoPrompt(item.dataset.address!)
+    })
+
+    // Right-click context menu
+    item.addEventListener('contextmenu', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+
+      contextMenu?.show(
+        e.clientX,
+        e.clientY,
+        [
+          { key: 'C', label: 'Command', action: 'command' },
+          { key: 'M', label: 'Message', action: 'message' },
+          { key: 'I', label: 'Info', action: 'info' },
+          { key: 'N', label: 'Rename', action: 'rename' },
+          { key: 'R', label: 'Restart', action: 'restart' },
+          { key: 'D', label: `Dismiss "${session.name}"`, action: 'delete', danger: true },
+        ],
+        { zoneId: session.claudeSessionId, managedSessionId: session.id, sessionName: session.name }
+      )
+    })
+
+    list.appendChild(item)
+  }
+}
+
+/**
+ * Insert an @address into the prompt input
+ */
+function insertAddressIntoPrompt(address: string): void {
+  const input = document.getElementById('prompt-input') as HTMLTextAreaElement
+  if (!input) return
+
+  // If input is empty or ends with whitespace, just add the address
+  // Otherwise add a space before the address
+  const currentValue = input.value
+  const needsSpace = currentValue.length > 0 && !/\s$/.test(currentValue)
+  const prefix = needsSpace ? ' ' : ''
+
+  input.value = currentValue + prefix + address + ' '
+  input.focus()
+
+  // Trigger input event for auto-resize
+  input.dispatchEvent(new Event('input', { bubbles: true }))
+}
+
+/**
+ * Setup zone address panel event handlers
+ */
+function setupZoneAddressPanel(): void {
+  // Handle @all button click
+  const allButton = document.querySelector('.zone-address-all')
+  if (allButton) {
+    allButton.addEventListener('click', () => {
+      insertAddressIntoPrompt('@all')
+    })
+  }
+}
+
 /**
  * Create a new managed session
  */
 interface SessionFlags {
-  continue?: boolean
   skipPermissions?: boolean
   chrome?: boolean
 }
@@ -540,42 +681,6 @@ async function deleteManagedSession(sessionId: string): Promise<void> {
     state.selectedManagedSession = null
     const targetEl = document.getElementById('prompt-target')
     if (targetEl) targetEl.innerHTML = ''
-  }
-  // Update will be broadcast via WebSocket
-}
-
-/**
- * Restart an offline session
- */
-async function restartManagedSession(sessionId: string, sessionName: string): Promise<void> {
-  // Show feedback while restarting
-  const statusEl = document.getElementById('connection-status')
-  const originalText = statusEl?.textContent
-  if (statusEl) {
-    statusEl.textContent = `Restarting ${sessionName}...`
-    statusEl.className = ''
-  }
-
-  const data = await sessionAPI.restartSession(sessionId)
-
-  if (!data.ok) {
-    console.error('Failed to restart session:', data.error)
-    if (statusEl) {
-      statusEl.textContent = `Failed: ${data.error}`
-      statusEl.className = 'error'
-      setTimeout(() => {
-        statusEl.textContent = originalText || 'Connected'
-        statusEl.className = 'connected'
-      }, 3000)
-    }
-  } else {
-    if (statusEl) {
-      statusEl.textContent = `${sessionName} restarted!`
-      statusEl.className = 'connected'
-      setTimeout(() => {
-        statusEl.textContent = originalText || 'Connected'
-      }, 2000)
-    }
   }
   // Update will be broadcast via WebSocket
 }
@@ -710,12 +815,10 @@ function setupManagedSessions(): void {
     const cwd = cwdInput?.value.trim() || undefined
 
     // Read flag checkboxes
-    const continueCheck = document.getElementById('session-opt-continue') as HTMLInputElement
     const skipPermsCheck = document.getElementById('session-opt-skip-perms') as HTMLInputElement
     const chromeCheck = document.getElementById('session-opt-chrome') as HTMLInputElement
 
     const flags: SessionFlags = {
-      continue: continueCheck?.checked ?? true,
       skipPermissions: skipPermsCheck?.checked ?? true,
       chrome: chromeCheck?.checked ?? false,
     }
@@ -831,6 +934,18 @@ function handleContextMenuAction(action: string, context: ContextMenuContext): v
     showSendMessageModal(context.zoneId)
   } else if (action === 'info' && context.zoneId) {
     showZoneInfo(context.zoneId)
+  } else if (action === 'rename' && context.managedSessionId) {
+    const currentName = (context.sessionName as string) || ''
+    showTextLabelModal({
+      title: 'Rename Zone',
+      placeholder: 'Enter new name...',
+      initialText: currentName,
+      maxLength: 100,
+    }).then(newName => {
+      if (newName && newName !== currentName) {
+        renameManagedSession(context.managedSessionId as string, newName)
+      }
+    })
   } else if (action === 'restart' && context.zoneId) {
     restartZoneWithResume(context.zoneId)
   } else if (action === 'delete' && context.zoneId) {
@@ -1162,7 +1277,7 @@ function setupClickToPrompt(): void {
 
   // Zone drag state
   let zoneDragPending: { sessionId: string; timeoutId: ReturnType<typeof setTimeout> } | null = null
-  const ZONE_DRAG_THRESHOLD = 50  // ms - hold time before drag starts
+  const ZONE_DRAG_THRESHOLD = 200  // ms - hold time before drag starts
 
   // Debounced save for hex art persistence (includes zone elevations)
   let hexArtSaveTimer: ReturnType<typeof setTimeout> | null = null
@@ -1368,6 +1483,16 @@ function setupClickToPrompt(): void {
           saveZonePosition(managed.id, newHex)
           console.log(`Saved zone position for "${managed.name}" at`, newHex)
         }
+
+        // Move Claude avatar to new zone center
+        const sessionState = state.sessions.get(dragZoneId)
+        if (sessionState?.zone) {
+          const centerStation = sessionState.zone.stations.get('center')
+          if (centerStation) {
+            sessionState.claude.moveToPosition(centerStation.position, 'center')
+          }
+        }
+
         if (state.soundEnabled) {
           soundManager.play('success', { zoneId: dragZoneId })
         }
@@ -1524,11 +1649,11 @@ function setupClickToPrompt(): void {
     const sessionId = findClickedZone()
 
     if (sessionId) {
-      // Find the managed session name for display
+      // Find the managed session for display and context
       const managed = state.managedSessions.find(s => s.claudeSessionId === sessionId)
       const zoneName = managed?.name || sessionId.slice(0, 8)
 
-      // Show context menu with command, message, info, restart, and delete options
+      // Show context menu with command, message, info, rename, restart, and delete options
       contextMenu?.show(
         event.clientX,
         event.clientY,
@@ -1536,10 +1661,11 @@ function setupClickToPrompt(): void {
           { key: 'C', label: `Command`, action: 'command' },
           { key: 'M', label: `Message`, action: 'message' },
           { key: 'I', label: `Info`, action: 'info' },
+          { key: 'N', label: `Rename`, action: 'rename' },
           { key: 'R', label: `Restart`, action: 'restart' },
           { key: 'D', label: `Dismiss "${zoneName}"`, action: 'delete', danger: true },
         ],
-        { zoneId: sessionId }
+        { zoneId: sessionId, managedSessionId: managed?.id, sessionName: zoneName }
       )
     }
   })
@@ -1705,15 +1831,14 @@ function getOrCreateSession(sessionId: string): SessionState | null {
   // (so we can get the hint position from it)
   const linkedManagedSession = tryLinkToManagedSession(sessionId)
 
-  // Look up hint position: first check saved zone position, then pending hints
+  // Look up zone position: first check saved position (exact), then pending hints
+  let exactHexCoord: { q: number; r: number } | undefined
   let hintPosition: { x: number; z: number } | undefined
   if (linkedManagedSession) {
-    // Check for saved zone position from server
+    // Check for saved zone position from server (use exact coord to avoid drift)
     if (linkedManagedSession.zonePosition) {
-      // Convert hex coords back to cartesian for hint
-      const cartesian = state.scene.hexGrid.axialToCartesian(linkedManagedSession.zonePosition)
-      hintPosition = { x: cartesian.x, z: cartesian.z }
-      console.log(`Restoring zone position for "${linkedManagedSession.name}" at hex`, linkedManagedSession.zonePosition)
+      exactHexCoord = linkedManagedSession.zonePosition
+      console.log(`Restoring zone position for "${linkedManagedSession.name}" at exact hex`, exactHexCoord)
     } else {
       // Fall back to pending hints (from modal click)
       hintPosition = pendingZoneHints.get(linkedManagedSession.name)
@@ -1723,8 +1848,8 @@ function getOrCreateSession(sessionId: string): SessionState | null {
     }
   }
 
-  // Create zone in the 3D scene with direction-aware placement
-  const zone = state.scene.createZone(sessionId, { hintPosition })
+  // Create zone in the 3D scene - use exact coord if restoring, otherwise hint/spiral
+  const zone = state.scene.createZone(sessionId, { exactHexCoord, hintPosition })
 
   // Clean up pending zone now that real zone exists
   if (linkedManagedSession) {
@@ -2212,11 +2337,18 @@ function handleEvent(event: ClaudeEvent) {
     }
 
     case 'stop': {
+      const stopEvent = event as import('../shared/types').StopEvent
       // [Sound, character, context, zone status handled by EventBus]
       // [Thinking indicator handled by EventBus: feedHandlers.ts]
 
       // Clear current tool tracking
       state.currentTools.delete(event.sessionId)
+
+      // Track if response was addressed (for AttentionSystem to check on status change)
+      const managedSession = state.managedSessions.find(s => s.claudeSessionId === event.sessionId)
+      if (managedSession && state.attentionSystem) {
+        state.attentionSystem.setAddressedResponse(managedSession.id, stopEvent.hasAddressedResponse ?? false)
+      }
 
       // Update UI badge (zone attention set by zoneHandlers)
       updateAttentionBadge()
@@ -2263,7 +2395,6 @@ function handleEvent(event: ClaudeEvent) {
 // Prompt Submission
 // ============================================================================
 
-const PROMPT_URL = `${API_URL}/prompt`
 const CONFIG_URL = `${API_URL}/config`
 
 async function fetchConfig() {
@@ -2808,6 +2939,66 @@ function setupSettingsModal(): void {
     closeModal()
   })
 
+  // Reset tokens button
+  const resetTokensBtn = document.getElementById('settings-reset-tokens')
+  resetTokensBtn?.addEventListener('click', async () => {
+    const confirmed = window.confirm(
+      'Reset all token counters to zero?\n\n' +
+      'This will clear cumulative token usage for all sessions.'
+    )
+    if (!confirmed) return
+
+    try {
+      const response = await fetch(`${API_URL}/tokens/reset`, { method: 'POST' })
+      if (response.ok) {
+        showToast('Token counters reset', { type: 'success' })
+      } else {
+        showToast('Failed to reset tokens', { type: 'error' })
+      }
+    } catch (e) {
+      console.error('Failed to reset tokens:', e)
+      showToast('Failed to reset tokens', { type: 'error' })
+    }
+    closeModal()
+  })
+
+  // Shutdown server button
+  const shutdownBtn = document.getElementById('settings-shutdown-server')
+  shutdownBtn?.addEventListener('click', async () => {
+    // Confirm before shutdown
+    const confirmed = window.confirm(
+      'Are you sure you want to shutdown the server?\n\n' +
+      'This will:\n' +
+      '• Gracefully exit all Claude sessions\n' +
+      '• Clean up any stray processes\n' +
+      '• Stop the Vibecraft server\n\n' +
+      'You can restart the server later and sessions will be restored.'
+    )
+
+    if (!confirmed) return
+
+    closeModal()
+    showToast('Shutting down server...', { type: 'info', duration: 10000 })
+
+    try {
+      const response = await fetch(`${API_URL}/shutdown`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ killTmux: true, exitServer: true })
+      })
+
+      const result = await response.json()
+      if (result.ok) {
+        showToast('Server shutdown complete', { type: 'success' })
+      } else {
+        showToast(`Shutdown failed: ${result.error || result.message}`, { type: 'error' })
+      }
+    } catch (e) {
+      // Expected - server will close connection during shutdown
+      showToast('Server has stopped', { type: 'info' })
+    }
+  })
+
   // Escape to close
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && modal.classList.contains('visible')) {
@@ -3015,6 +3206,11 @@ function init() {
     return session?.name || null
   })
 
+  // Set up reply callback for messages in @Vibecraft inbox
+  state.feedManager.onReplyClick = (address: string) => {
+    insertAddressIntoPrompt(address)
+  }
+
   // Register EventBus handlers (decoupled event handling)
   registerAllHandlers()
 
@@ -3064,19 +3260,28 @@ function init() {
     }
   })
 
-  // Handle token updates
+  // Handle token updates - display global total across all sessions
   state.client.onTokens((data) => {
-    // Update feed panel stat
-    const tokensEl = document.getElementById('stat-tokens')
-    if (tokensEl) {
-      tokensEl.textContent = data.cumulative.toLocaleString()
-    }
-    // Update top-left HUD with formatted display
-    const tokenCounter = document.getElementById('token-counter')
-    if (tokenCounter) {
-      tokenCounter.textContent = `⚡ ${formatTokens(data.cumulative)}`
-      tokenCounter.title = `${data.cumulative.toLocaleString()} tokens used`
-    }
+    // Store per-session token data (kept for potential future use)
+    state.sessionTokens.set(data.session, {
+      current: data.current,
+      cumulative: data.cumulative,
+    })
+
+    // Display global total from server
+    updateTokenDisplay(data.total)
+  })
+
+  // Handle token reset
+  state.client.onTokensReset(() => {
+    state.sessionTokens.clear()
+    updateTokenDisplay(0)
+  })
+
+  // Handle hook-based permission requests
+  state.client.onPermissionRequest((event) => {
+    console.log('[PermissionRequest] Hook-based permission:', event.tool, event.requestId)
+    showHookPermissionModal(event.sessionId, event.tool, event.toolInput, event.requestId)
   })
 
   // Handle managed sessions updates
@@ -3228,11 +3433,16 @@ function init() {
         claudeToManagedLink.set(session.claudeSessionId, session.id)
 
         // Update zone floor status based on session status
+        // Preserve attention state - don't overwrite if zone needs attention
+        // Check BOTH attentionSystem (for modals) AND zone.attentionReason (for stop events)
         if (state.scene) {
+          const zone = state.scene.getZone(session.claudeSessionId)
           const zoneStatus = session.status === 'working' ? 'working'
             : session.status === 'waiting' ? 'waiting'
             : session.status === 'offline' ? 'offline'
             : session.status === 'stopped' ? 'stopped'
+            : zone?.attentionReason ? 'attention'  // Zone has attention (stop event, question, etc.)
+            : state.attentionSystem?.needsAttention(session.id) ? 'attention'  // Modal queue
             : 'idle'
           state.scene.setZoneStatus(session.claudeSessionId, zoneStatus)
         }
@@ -3306,6 +3516,9 @@ function init() {
     state.managedSessions = sessions
     renderManagedSessions()
 
+    // Update zone address panel if visible
+    updateZoneAddressPanel()
+
     // Sync zone labels with managed session names
     syncZoneLabels()
 
@@ -3362,7 +3575,9 @@ function init() {
       }
       showPermissionModal(sessionId, tool, context, options)
     } else if (message.type === 'permission_resolved') {
-      hidePermissionModal()
+      const { sessionId } = message.payload as { sessionId: string }
+      resolvePermission(sessionId)
+      onPermissionResolved(sessionId) // Enable corrective input if in denial mode
     } else if (message.type === 'text_tiles') {
       // Update text tiles in scene
       const tiles = message.payload as import('../shared/types').TextTile[]
@@ -3505,6 +3720,9 @@ function init() {
 
   // Setup zone timeout modal (shown when zone creation takes too long)
   setupZoneTimeoutModal()
+
+  // Setup zone address panel (for @Vibecraft inbox)
+  setupZoneAddressPanel()
 
   // Setup not-connected overlay
   setupNotConnectedOverlay()

@@ -131,16 +131,19 @@ fi
 # =============================================================================
 
 case "$hook_event_name" in
-  PreToolUse)       event_type="pre_tool_use" ;;
-  PostToolUse)      event_type="post_tool_use" ;;
-  Stop)             event_type="stop" ;;
-  SubagentStop)     event_type="subagent_stop" ;;
-  SessionStart)     event_type="session_start" ;;
-  SessionEnd)       event_type="session_end" ;;
-  UserPromptSubmit) event_type="user_prompt_submit" ;;
-  Notification)     event_type="notification" ;;
-  PreCompact)       event_type="pre_compact" ;;
-  *)                event_type="unknown" ;;
+  PreToolUse)         event_type="pre_tool_use" ;;
+  PostToolUse)        event_type="post_tool_use" ;;
+  PostToolUseFailure) event_type="post_tool_use_failure" ;;
+  Stop)               event_type="stop" ;;
+  SubagentStart)      event_type="subagent_start" ;;
+  SubagentStop)       event_type="subagent_stop" ;;
+  SessionStart)       event_type="session_start" ;;
+  SessionEnd)         event_type="session_end" ;;
+  UserPromptSubmit)   event_type="user_prompt_submit" ;;
+  Notification)       event_type="notification" ;;
+  PreCompact)         event_type="pre_compact" ;;
+  PermissionRequest)  event_type="permission_request" ;;
+  *)                  event_type="unknown" ;;
 esac
 
 # =============================================================================
@@ -227,15 +230,79 @@ case "$event_type" in
       }')
     ;;
 
+  post_tool_use_failure)
+    tool_name=$(echo "$input" | "$JQ" -r '.tool_name // "unknown"')
+    tool_input=$(echo "$input" | "$JQ" -c '.tool_input // {}')
+    tool_use_id=$(echo "$input" | "$JQ" -r '.tool_use_id // ""')
+    # Extract error message from tool response if available
+    error_msg=$(echo "$input" | "$JQ" -r '.tool_response.error // .tool_response.message // ""')
+
+    event=$("$JQ" -n -c \
+      --arg id "$event_id" \
+      --argjson timestamp "$timestamp" \
+      --arg type "$event_type" \
+      --arg sessionId "$session_id" \
+      --arg cwd "$cwd" \
+      --arg tmuxSession "$tmux_session" \
+      --arg tool "$tool_name" \
+      --argjson toolInput "$tool_input" \
+      --arg toolUseId "$tool_use_id" \
+      --arg error "$error_msg" \
+      '{
+        id: $id,
+        timestamp: $timestamp,
+        type: $type,
+        sessionId: $sessionId,
+        cwd: $cwd,
+        tmuxSession: $tmuxSession,
+        tool: $tool,
+        toolInput: $toolInput,
+        toolUseId: $toolUseId,
+        error: $error
+      }')
+    ;;
+
+  subagent_start)
+    # Extract subagent type and description from tool_input
+    subagent_type=$(echo "$input" | "$JQ" -r '.tool_input.subagent_type // "unknown"')
+    description=$(echo "$input" | "$JQ" -r '.tool_input.description // ""')
+    tool_use_id=$(echo "$input" | "$JQ" -r '.tool_use_id // ""')
+
+    event=$("$JQ" -n -c \
+      --arg id "$event_id" \
+      --argjson timestamp "$timestamp" \
+      --arg type "$event_type" \
+      --arg sessionId "$session_id" \
+      --arg cwd "$cwd" \
+      --arg tmuxSession "$tmux_session" \
+      --arg subagentType "$subagent_type" \
+      --arg toolUseId "$tool_use_id" \
+      --arg description "$description" \
+      '{
+        id: $id,
+        timestamp: $timestamp,
+        type: $type,
+        sessionId: $sessionId,
+        cwd: $cwd,
+        tmuxSession: $tmuxSession,
+        subagentType: $subagentType,
+        toolUseId: $toolUseId,
+        description: $description
+      }')
+    ;;
+
   stop|subagent_stop)
     stop_hook_active=$(echo "$input" | "$JQ" -r '.stop_hook_active // false')
     transcript_path=$(echo "$input" | "$JQ" -r '.transcript_path // ""')
 
-    # Try to extract latest assistant response from transcript
+    # Extract ONLY the final text block from the last assistant message
+    # This ensures code annotations (@onready, @export, etc.) in earlier text blocks
+    # are not parsed as @mentions. Real @mentions should be in the final text block
+    # after all tool use is complete.
     assistant_response=""
     if [ -n "$transcript_path" ] && [ -f "$transcript_path" ]; then
       assistant_response=$(tail -200 "$transcript_path" | \
-        "$JQ" -rs '[.[] | select(.type == "assistant") | select(.message.content | map(select(.type == "text")) | length > 0)] | last | .message.content | map(select(.type == "text")) | map(.text) | join("\n")' 2>/dev/null || echo "")
+        "$JQ" -rs '[.[] | select(.type == "assistant") | select(.message.content | map(select(.type == "text")) | length > 0)] | last | .message.content | [.[] | select(.type == "text")] | last | .text // ""' 2>/dev/null || echo "")
     fi
 
     event=$("$JQ" -n -c \
@@ -373,6 +440,75 @@ case "$event_type" in
         trigger: $trigger,
         customInstructions: $customInstructions
       }')
+    ;;
+
+  permission_request)
+    # PermissionRequest is a BLOCKING hook - we must POST to server and WAIT for response
+    # The response is output as JSON to stdout so Claude receives it
+    tool_name=$(echo "$input" | "$JQ" -r '.tool_name // "unknown"')
+    tool_input=$(echo "$input" | "$JQ" -c '.tool_input // {}')
+    tool_use_id=$(echo "$input" | "$JQ" -r '.tool_use_id // ""')
+    permission_mode=$(echo "$input" | "$JQ" -r '.permission_mode // "default"')
+
+    # Generate unique request ID for correlation
+    request_id="${session_id}-perm-${timestamp}-${RANDOM}"
+
+    event=$("$JQ" -n -c \
+      --arg id "$event_id" \
+      --argjson timestamp "$timestamp" \
+      --arg type "$event_type" \
+      --arg sessionId "$session_id" \
+      --arg cwd "$cwd" \
+      --arg tmuxSession "$tmux_session" \
+      --arg tool "$tool_name" \
+      --argjson toolInput "$tool_input" \
+      --arg toolUseId "$tool_use_id" \
+      --arg permissionMode "$permission_mode" \
+      --arg requestId "$request_id" \
+      '{
+        id: $id,
+        timestamp: $timestamp,
+        type: $type,
+        sessionId: $sessionId,
+        cwd: $cwd,
+        tmuxSession: $tmuxSession,
+        tool: $tool,
+        toolInput: $toolInput,
+        toolUseId: $toolUseId,
+        permissionMode: $permissionMode,
+        requestId: $requestId
+      }')
+
+    # Append to JSONL for history (non-blocking)
+    echo "$event" >> "$EVENTS_FILE"
+
+    # POST to server and WAIT for response (blocking - this is critical)
+    # Server will hold the request until user responds in UI
+    if [ -n "$CURL" ]; then
+      # Use longer timeouts since user may take time to respond
+      # The server endpoint /permission-request returns the decision
+      PERMISSION_URL="${VIBECRAFT_WS_NOTIFY%/event}/permission-request"
+      response=$("$CURL" -s -X POST "$PERMISSION_URL" \
+        -H "Content-Type: application/json" \
+        -d "$event" \
+        --connect-timeout 5 \
+        --max-time 300 2>/dev/null)  # 5 minute timeout for user response
+
+      # If we got a valid response, output it for Claude
+      if [ -n "$response" ] && echo "$response" | "$JQ" -e '.behavior' >/dev/null 2>&1; then
+        echo "$response"
+        exit 0
+      fi
+
+      # If no valid response, default to allow (fail-open for safety)
+      # This prevents hung sessions if server is unavailable
+      echo '{"behavior":"allow","reason":"vibecraft server unavailable"}'
+      exit 0
+    fi
+
+    # No curl available, default to allow
+    echo '{"behavior":"allow","reason":"vibecraft hook cannot reach server"}'
+    exit 0
     ;;
 
   *)

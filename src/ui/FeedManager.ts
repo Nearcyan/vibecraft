@@ -9,7 +9,7 @@
  */
 
 import { getToolIcon } from '../utils/ToolUtils'
-import type { ClaudeEvent, PreToolUseEvent, PostToolUseEvent, InterInstanceMessageEvent } from '../../shared/types'
+import type { ClaudeEvent, PreToolUseEvent, PostToolUseEvent, InterInstanceMessageEvent, StopEvent } from '../../shared/types'
 
 export class FeedManager {
   private feedEl: HTMLElement | null = null
@@ -34,6 +34,9 @@ export class FeedManager {
 
   // Session name resolver (claudeSessionId → name)
   private sessionNameResolver: ((sessionId: string) => string | null) | null = null
+
+  // Reply button callback
+  onReplyClick: ((address: string) => void) | null = null
 
   constructor() {
     this.feedEl = document.getElementById('activity-feed')
@@ -99,6 +102,13 @@ export class FeedManager {
     if (!this.feedEl) return
 
     this.activeFilter = sessionId
+
+    // Toggle class on feed container for CSS-based styling of messages
+    if (sessionId === '@vibecraft') {
+      this.feedEl.classList.add('viewing-vibecraft')
+    } else {
+      this.feedEl.classList.remove('viewing-vibecraft')
+    }
 
     this.feedEl.querySelectorAll('.feed-item').forEach((item) => {
       const itemEl = item as HTMLElement
@@ -255,6 +265,18 @@ export class FeedManager {
         if (icon) icon.textContent = '📤'
         this.queuedMessageItems.delete(event.id)
         return
+      }
+
+      // Mark pending reply items as replied when outgoing message is confirmed
+      if (msgEvent.sourceSessionId === 'vibecraft' && msgEvent.delivered) {
+        const targetName = msgEvent.targetSessionName
+        this.feedEl?.querySelectorAll('.feed-item[data-pending-reply-to]').forEach(item => {
+          const el = item as HTMLElement
+          if (el.dataset.pendingReplyTo === targetName) {
+            el.classList.add('replied')
+            delete el.dataset.pendingReplyTo
+          }
+        })
       }
     }
 
@@ -446,8 +468,14 @@ export class FeedManager {
       }
 
       case 'stop': {
-        const e = event as { response?: string; timestamp: number }
+        const e = event as StopEvent
         const response = e.response?.trim() || ''
+
+        // Skip rendering if this response contains @mentions (inter_instance_message event will show it)
+        // This prevents duplicate display: raw response + formatted inter-zone message
+        if (e.hasAddressedResponse) {
+          return
+        }
 
         // Skip duplicate responses
         if (response) {
@@ -504,26 +532,64 @@ export class FeedManager {
         item.dataset.sourceSessionId = e.sourceSessionId
         item.dataset.targetSessionId = e.targetSessionId
 
-        // Special styling for messages to/from Vibecraft (operator)
+        // Always add semantic classes for message direction
+        // CSS will apply gold styling only when viewing @Vibecraft tab
         const isToVibecraft = e.targetSessionId === 'vibecraft'
         const isFromVibecraft = e.sourceSessionId === 'vibecraft'
+
         if (isToVibecraft) {
-          item.classList.add('message-to-operator')
-        } else if (isFromVibecraft) {
-          item.classList.add('message-from-operator')
+          item.classList.add('message-to-vibecraft')
+        }
+        if (isFromVibecraft) {
+          item.classList.add('message-from-vibecraft')
         }
 
         if (e.delivered) {
-          // Successfully delivered message
-          const icon = isToVibecraft ? '🔔' : (isFromVibecraft ? '📢' : (e.sourceSessionId === event.sessionId ? '📤' : '📨'))
-          item.innerHTML = `
-            <div class="feed-item-header">
-              <div class="feed-item-icon">${icon}</div>
-              <div class="feed-item-title">${escapeHtml(e.sourceSessionName)} → ${escapeHtml(e.targetSessionName)}</div>
-              <div class="feed-item-time">${new Date(event.timestamp).toLocaleTimeString()}</div>
-            </div>
-            <div class="feed-item-content message-text">${escapeHtml(e.message)}</div>
-          `
+          // Check for system error (message sent to @System, routed to @Vibecraft)
+          if (e.isSystemError) {
+            item.classList.add('message-system-error')
+            item.innerHTML = `
+              <div class="feed-item-header">
+                <div class="feed-item-icon">🔴</div>
+                <div class="feed-item-title">@System Error</div>
+                <div class="feed-item-time">${new Date(event.timestamp).toLocaleTimeString()}</div>
+              </div>
+              <div class="feed-item-content system-error-preamble">
+                <strong>${escapeHtml(e.sourceSessionName)}</strong> attempted to message @System with the following content:
+              </div>
+              <div class="feed-item-content message-text system-error-body">${escapeHtml(e.message)}</div>
+            `
+          } else {
+            // Successfully delivered message
+            const icon = isToVibecraft ? '🔔' : (isFromVibecraft ? '📢' : (e.sourceSessionId === event.sessionId ? '📤' : '📨'))
+            // Always include reply button for messages TO vibecraft - CSS controls visibility
+            const replyButton = isToVibecraft
+              ? `<button class="message-reply-btn" data-reply-to="@&quot;${escapeHtml(e.sourceSessionName)}&quot;" title="Reply to ${escapeHtml(e.sourceSessionName)}">↩</button>`
+              : ''
+            item.innerHTML = `
+              <div class="feed-item-header">
+                <div class="feed-item-icon">${icon}</div>
+                <div class="feed-item-title">${escapeHtml(e.sourceSessionName)} → ${escapeHtml(e.targetSessionName)}</div>
+                <div class="feed-item-time">${new Date(event.timestamp).toLocaleTimeString()}</div>
+                ${replyButton}
+              </div>
+              <div class="feed-item-content message-text">${escapeHtml(e.message)}</div>
+            `
+            // Always add click handler for reply button - CSS controls visibility
+            if (isToVibecraft) {
+              const btn = item.querySelector('.message-reply-btn')
+              btn?.addEventListener('click', (ev) => {
+                ev.stopPropagation()  // Don't trigger item click
+                const replyTo = (ev.target as HTMLElement).dataset.replyTo
+                if (replyTo) {
+                  // Store item ID so we can mark as replied when message is confirmed
+                  item.dataset.pendingReplyTo = e.sourceSessionName
+                  this.onReplyClick?.(replyTo)
+                  // Don't add 'replied' class here - will be added when reply is sent
+                }
+              })
+            }
+          }
         } else if (e.queued) {
           // Message queued for delivery (target is busy)
           item.classList.add('message-queued')

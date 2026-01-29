@@ -271,15 +271,19 @@ if (args[0] === 'setup') {
     settings.hooks[eventType].push(entry)
   }
 
-  // Configure ALL hooks
+  // Configure ALL hooks (12 total)
   addHook('PreToolUse', toolHookEntry)
   addHook('PostToolUse', toolHookEntry)
+  addHook('PostToolUseFailure', toolHookEntry)  // Error emote visualization
   addHook('Stop', genericHookEntry)
+  addHook('SubagentStart', genericHookEntry)   // Subagent orb visualization
   addHook('SubagentStop', genericHookEntry)
   addHook('SessionStart', genericHookEntry)
   addHook('SessionEnd', genericHookEntry)
   addHook('UserPromptSubmit', genericHookEntry)
   addHook('Notification', genericHookEntry)
+  addHook('PreCompact', genericHookEntry)       // Bookshelf compaction animation
+  addHook('PermissionRequest', toolHookEntry)  // Hook-based permission handling
 
   // Write settings
   try {
@@ -298,15 +302,19 @@ if (args[0] === 'setup') {
   console.log('Setup complete!')
   console.log('='.repeat(50))
 
-  console.log('\nHooks configured:')
+  console.log('\nHooks configured (12):')
   console.log('  - PreToolUse')
   console.log('  - PostToolUse')
+  console.log('  - PostToolUseFailure')
   console.log('  - Stop')
+  console.log('  - SubagentStart')
   console.log('  - SubagentStop')
   console.log('  - SessionStart')
   console.log('  - SessionEnd')
   console.log('  - UserPromptSubmit')
   console.log('  - Notification')
+  console.log('  - PreCompact')
+  console.log('  - PermissionRequest')
 
   // Check dependencies
   let hasWarnings = false
@@ -407,8 +415,9 @@ if (args[0] === 'uninstall') {
 
   // Remove vibecraft hooks from each event type
   const hookTypes = [
-    'PreToolUse', 'PostToolUse', 'Stop', 'SubagentStop',
-    'SessionStart', 'SessionEnd', 'UserPromptSubmit', 'Notification'
+    'PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'Stop', 'SubagentStart', 'SubagentStop',
+    'SessionStart', 'SessionEnd', 'UserPromptSubmit', 'Notification', 'PreCompact',
+    'PermissionRequest'
   ]
 
   let removedCount = 0
@@ -595,8 +604,9 @@ if (args[0] === 'doctor') {
       const settings = JSON.parse(readFileSync(settingsPath, 'utf-8'))
       const hooks = settings.hooks || {}
 
-      const hookTypes = ['PreToolUse', 'PostToolUse', 'Stop', 'SubagentStop',
-                         'SessionStart', 'SessionEnd', 'UserPromptSubmit', 'Notification']
+      const hookTypes = ['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'Stop', 'SubagentStart', 'SubagentStop',
+                         'SessionStart', 'SessionEnd', 'UserPromptSubmit', 'Notification', 'PreCompact',
+                         'PermissionRequest']
 
       let configuredHooks = []
       let missingHooks = []
