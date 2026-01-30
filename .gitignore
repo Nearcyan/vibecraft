@@ -36,3 +36,8 @@ npm-debug.log*
 bin/vibecraft
 scripts/test-*.sh
 todo.txt
+
+# Development notes (not for public repo)
+FIELD_TEST_NOTES.md
+PR_DESCRIPTION.md
+DEV_JOURNAL.md

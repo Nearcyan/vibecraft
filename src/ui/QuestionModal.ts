@@ -195,22 +195,18 @@ async function sendQuestionResponse(response: string): Promise<void> {
 
   const sessionId = currentQuestion.managedSessionId
 
+  if (!sessionId) {
+    console.error('No managed session ID for question - cannot send response')
+    hideQuestionModal()
+    return
+  }
+
   try {
-    if (sessionId) {
-      // Send to managed session
-      await fetch(`${context.apiUrl}/sessions/${sessionId}/prompt`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: response }),
-      })
-    } else {
-      // Send to default tmux session
-      await fetch(`${context.apiUrl}/prompt`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: response, send: true }),
-      })
-    }
+    await fetch(`${context.apiUrl}/sessions/${sessionId}/prompt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: response }),
+    })
   } catch (e) {
     console.error('Failed to send question response:', e)
   }

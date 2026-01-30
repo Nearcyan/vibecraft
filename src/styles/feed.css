@@ -121,13 +121,23 @@
   color: #4ade80;
 }
 
-/* Activity feed wrapper (for positioning scroll button) */
+/* Activity feed wrapper */
 #activity-feed-wrapper {
   flex: 1;
   position: relative;
   overflow: hidden;
   display: flex;
+  flex-direction: row;  /* Zone panel + feed side by side */
+}
+
+/* Feed content container (holds feed + scroll button) */
+#feed-content {
+  flex: 1;
+  position: relative;
+  display: flex;
   flex-direction: column;
+  overflow: hidden;
+  min-width: 0;  /* Allow shrinking */
 }
 
 /* Activity feed scroll area */
@@ -327,6 +337,7 @@
 .feed-item-content.prompt-text {
   font-style: italic;
   color: rgba(255, 255, 255, 0.9);
+  white-space: pre-wrap;
 }
 
 /* Expandable details */
@@ -490,6 +501,166 @@
   font-size: 13px;
 }
 
+/* Inter-instance messaging */
+.feed-item.inter-instance-message {
+  background: linear-gradient(135deg, rgba(99, 102, 241, 0.1), rgba(168, 85, 247, 0.1));
+  border-color: rgba(168, 85, 247, 0.3);
+  border-left: 3px solid #a855f7;
+}
+
+.feed-item.inter-instance-message .feed-item-title {
+  color: #c4b5fd;
+  font-weight: 500;
+}
+
+.feed-item.inter-instance-message .message-text {
+  display: block;
+  color: rgba(255, 255, 255, 0.85);
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  line-height: 1.5;
+}
+
+.feed-item.inter-instance-message.message-failed {
+  background: linear-gradient(135deg, rgba(239, 68, 68, 0.1), rgba(168, 85, 247, 0.05));
+  border-color: rgba(239, 68, 68, 0.3);
+  border-left: 3px solid #ef4444;
+}
+
+.feed-item.inter-instance-message.message-failed .feed-item-title {
+  color: #fca5a5;
+}
+
+.feed-item.inter-instance-message .feed-item-error {
+  margin-top: 8px;
+  color: #f87171;
+  font-size: 12px;
+}
+
+/* System error messages (@System redirected to @Vibecraft) */
+.feed-item.inter-instance-message.message-system-error {
+  background: linear-gradient(135deg, rgba(239, 68, 68, 0.15), rgba(127, 29, 29, 0.1));
+  border-color: rgba(239, 68, 68, 0.4);
+  border-left: 3px solid #ef4444;
+}
+
+.feed-item.inter-instance-message.message-system-error .feed-item-title {
+  color: #f87171;
+}
+
+.feed-item.inter-instance-message.message-system-error .system-error-preamble {
+  color: #fca5a5;
+  font-size: 13px;
+  margin-bottom: 8px;
+}
+
+.feed-item.inter-instance-message.message-system-error .system-error-body {
+  background: rgba(0, 0, 0, 0.2);
+  padding: 8px;
+  border-radius: 4px;
+  border-left: 2px solid rgba(239, 68, 68, 0.5);
+}
+
+/* Queued inter-zone messages (target is busy) */
+.feed-item.inter-instance-message.message-queued {
+  background: rgba(251, 191, 36, 0.12);
+  border-color: rgba(251, 191, 36, 0.35);
+  opacity: 0.85;
+}
+
+.feed-item.inter-instance-message.message-queued .feed-item-icon {
+  animation: pulse-queue 2s ease-in-out infinite;
+}
+
+/* Reply button - hidden by default, shown in @Vibecraft tab */
+.message-reply-btn {
+  display: none;
+  padding: 4px 8px;
+  font-size: 14px;
+  background: rgba(251, 191, 36, 0.2);
+  border: 1px solid rgba(251, 191, 36, 0.4);
+  border-radius: 4px;
+  color: #fcd34d;
+  cursor: pointer;
+  transition: all 0.15s;
+  margin-left: auto;
+}
+
+/* Show reply button only in @Vibecraft tab */
+.viewing-vibecraft .message-reply-btn {
+  display: inline-block;
+}
+
+.message-reply-btn:hover {
+  background: rgba(251, 191, 36, 0.35);
+  border-color: rgba(251, 191, 36, 0.6);
+  transform: scale(1.05);
+}
+
+.message-reply-btn:active {
+  transform: scale(0.95);
+}
+
+/* Messages TO vibecraft - gold styling only in @Vibecraft tab */
+.viewing-vibecraft .feed-item.inter-instance-message.message-to-vibecraft {
+  background: linear-gradient(135deg, rgba(251, 191, 36, 0.2), rgba(245, 158, 11, 0.15));
+  border-color: rgba(251, 191, 36, 0.5);
+  border-left: 4px solid #fbbf24;
+  box-shadow: 0 0 12px rgba(251, 191, 36, 0.2);
+  animation: operator-pulse 2s ease-in-out infinite;
+}
+
+.viewing-vibecraft .feed-item.inter-instance-message.message-to-vibecraft .feed-item-title {
+  color: #fcd34d;
+  font-weight: 600;
+}
+
+.viewing-vibecraft .feed-item.inter-instance-message.message-to-vibecraft .feed-item-icon {
+  background: rgba(251, 191, 36, 0.3);
+}
+
+/* Messages FROM vibecraft - cyan styling only in @Vibecraft tab */
+.viewing-vibecraft .feed-item.inter-instance-message.message-from-vibecraft {
+  background: linear-gradient(135deg, rgba(34, 211, 238, 0.15), rgba(6, 182, 212, 0.1));
+  border-color: rgba(34, 211, 238, 0.4);
+  border-left: 4px solid #22d3ee;
+}
+
+.viewing-vibecraft .feed-item.inter-instance-message.message-from-vibecraft .feed-item-title {
+  color: #67e8f9;
+  font-weight: 600;
+}
+
+.viewing-vibecraft .feed-item.inter-instance-message.message-from-vibecraft .feed-item-icon {
+  background: rgba(34, 211, 238, 0.3);
+}
+
+/* Replied message state - dimmed */
+.feed-item.inter-instance-message.message-to-vibecraft.replied {
+  opacity: 0.6;
+  animation: none;
+  box-shadow: none;
+}
+
+.feed-item.inter-instance-message.message-to-vibecraft.replied .message-reply-btn {
+  background: rgba(74, 222, 128, 0.2);
+  border-color: rgba(74, 222, 128, 0.4);
+  color: #4ade80;
+}
+
+.feed-item.inter-instance-message.message-to-vibecraft.replied .message-reply-btn::after {
+  content: ' ✓';
+}
+
+@keyframes operator-pulse {
+  0%, 100% {
+    box-shadow: 0 0 8px rgba(251, 191, 36, 0.2);
+  }
+  50% {
+    box-shadow: 0 0 16px rgba(251, 191, 36, 0.4);
+  }
+}
+
 /* Thinking indicator */
 .feed-item.thinking-indicator {
   background: rgba(251, 191, 36, 0.08);
@@ -542,4 +713,42 @@
     opacity: 1;
     transform: translateY(-4px);
   }
+}
+
+/* Queued prompt styling */
+.feed-item.user-prompt.queued {
+  background: rgba(251, 191, 36, 0.12);
+  border-color: rgba(251, 191, 36, 0.35);
+  opacity: 0.85;
+}
+
+.feed-item.user-prompt.queued .feed-item-icon {
+  animation: pulse-queue 2s ease-in-out infinite;
+}
+
+@keyframes pulse-queue {
+  0%, 100% { opacity: 0.7; }
+  50% { opacity: 1; }
+}
+
+.queued-badge {
+  font-size: 10px;
+  padding: 2px 8px;
+  background: rgba(251, 191, 36, 0.3);
+  border: 1px solid rgba(251, 191, 36, 0.5);
+  border-radius: 10px;
+  color: #fcd34d;
+  font-weight: 500;
+}
+
+.queued-badge.delivered {
+  background: rgba(74, 222, 128, 0.2);
+  border-color: rgba(74, 222, 128, 0.4);
+  color: #4ade80;
+}
+
+.feed-item.user-prompt.delivered {
+  background: rgba(167, 139, 250, 0.1);
+  border-color: rgba(167, 139, 250, 0.3);
+  opacity: 1;
 }

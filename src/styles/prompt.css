@@ -165,11 +165,27 @@
   position: relative;
   flex: 1;
   display: flex;
+  align-items: flex-start;
+}
+
+.input-wrapper .sender-badge {
+  position: absolute;
+  left: 12px;
+  top: 12px;
+  font-size: 11px;
+  font-family: monospace;
+  color: #a78bfa;
+  background: rgba(167, 139, 250, 0.15);
+  padding: 2px 6px;
+  border-radius: 4px;
+  pointer-events: none;
+  z-index: 1;
 }
 
 .input-wrapper #prompt-input {
   flex: 1;
   border-radius: 8px;
+  padding-left: 90px; /* Make room for sender badge */
 }
 
 /* Voice transcript indicator */

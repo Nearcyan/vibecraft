@@ -19,7 +19,9 @@ import {
   type ClaudeEvent,
   type PreToolUseEvent,
   type PostToolUseEvent,
+  type InterInstanceMessageEvent,
   type ManagedSession,
+  getStationForTool,
 } from '../shared/types'
 import { soundManager } from './audio'
 
@@ -39,7 +41,7 @@ import {
   hideQuestionModal,
   type QuestionData,
 } from './ui/QuestionModal'
-import { toast } from './ui/Toast'
+import { toast, showToast } from './ui/Toast'
 import {
   setupZoneInfoModal,
   showZoneInfoModal,
@@ -52,8 +54,15 @@ import {
 import {
   setupPermissionModal,
   showPermissionModal,
+  showHookPermissionModal,
   hidePermissionModal,
+  resolvePermission,
+  onPermissionResolved,
 } from './ui/PermissionModal'
+import {
+  setupRestartConfirmModal,
+  showRestartConfirmModal,
+} from './ui/RestartConfirmModal'
 import { setupSlashCommands, isSlashCommand } from './ui/SlashCommands'
 import { setupDirectoryAutocomplete } from './ui/DirectoryAutocomplete'
 import { checkForUpdates } from './ui/VersionChecker'
@@ -127,11 +136,14 @@ interface AppState {
   soundEnabled: boolean  // Whether to play sounds
   hasAutoOverviewed: boolean  // Whether we've done initial auto-overview for 2+ sessions
   userChangedCamera: boolean  // Whether user has manually changed camera (to avoid overriding)
+  hasInitializedSelection: boolean  // Whether we've done initial session selection
+  sessionTokens: Map<string, { current: number; cumulative: number }>  // Token tracking per tmux session
   voice: VoiceState | null  // Voice input state and controls
   lastPrompts: Map<string, string>  // Last prompt sent per Claude session ID
   promptHistory: string[]  // History of sent prompts for up/down navigation
   historyIndex: number  // Current position in history (-1 = not navigating)
   historyDraft: string  // Saved draft when navigating history
+  currentTools: Map<string, string>  // Current tool per session (for output streaming)
 }
 
 const state: AppState = {
@@ -149,11 +161,14 @@ const state: AppState = {
   soundEnabled: true,
   hasAutoOverviewed: false,
   userChangedCamera: false,
+  hasInitializedSelection: false,
   voice: null,  // Initialized in setupVoiceInput()
   lastPrompts: new Map(),
   promptHistory: [],
   historyIndex: -1,
   historyDraft: '',
+  currentTools: new Map(),
+  sessionTokens: new Map(),
 }
 
 // Expose for console testing (can remove in production)
@@ -172,6 +187,25 @@ const pendingZoneTimeouts = new Map<string, ReturnType<typeof setTimeout>>()
 
 // Zone creation timeout in ms
 const ZONE_CREATION_TIMEOUT = 10000
+
+// ============================================================================
+// Token Display Helper
+// ============================================================================
+
+/**
+ * Update the token counter display
+ */
+function updateTokenDisplay(cumulative: number): void {
+  const tokensEl = document.getElementById('stat-tokens')
+  if (tokensEl) {
+    tokensEl.textContent = cumulative.toLocaleString()
+  }
+  const tokenCounter = document.getElementById('token-counter')
+  if (tokenCounter) {
+    tokenCounter.textContent = `⚡ ${formatTokens(cumulative)}`
+    tokenCounter.title = `${cumulative.toLocaleString()} tokens used`
+  }
+}
 
 // ============================================================================
 // Managed Sessions (Orchestration)
@@ -202,10 +236,19 @@ function renderManagedSessions(): void {
     }
   }
 
-  // Update "All Sessions" active state
+  // Update "All Sessions" and "@Vibecraft" active states
+  const currentView = localStorage.getItem('vibecraft-selected-session')
+  const isVibecraftView = currentView === '@vibecraft'
+
   const allItem = document.querySelector('.session-item.all-sessions')
   if (allItem) {
-    allItem.classList.toggle('active', state.selectedManagedSession === null)
+    // All Sessions is active when no session selected AND not in @Vibecraft view
+    allItem.classList.toggle('active', state.selectedManagedSession === null && !isVibecraftView)
+  }
+
+  const vibecraftItem = document.querySelector('.session-item.vibecraft-inbox')
+  if (vibecraftItem) {
+    vibecraftItem.classList.toggle('active', isVibecraftView)
   }
 
   state.managedSessions.forEach((session, index) => {
@@ -240,6 +283,8 @@ function renderManagedSessions(): void {
       detail = `Using ${session.currentTool}`
     } else if (session.status === 'offline') {
       detail = lastActive ? `Offline · was ${lastActive}` : 'Offline - click 🔄 to restart'
+    } else if (session.status === 'stopped') {
+      detail = 'Claude exited - click 🔄 to restart'
     } else {
       detail = projectName ? `📁 ${projectName}` : 'Ready'
     }
@@ -271,44 +316,34 @@ function renderManagedSessions(): void {
       <div class="session-status ${statusClass}"></div>
       <div class="session-info">
         <div class="session-name">${escapeHtml(session.name)}</div>
-        <div class="${detailClass}">${detail}${!needsAttention && session.status !== 'offline' && lastActive ? ` · ${lastActive}` : ''}</div>
+        <div class="${detailClass}">${detail}${!needsAttention && session.status !== 'offline' && session.status !== 'stopped' && lastActive ? ` · ${lastActive}` : ''}</div>
         ${truncatedPrompt ? `<div class="session-prompt">💬 ${escapeHtml(truncatedPrompt)}</div>` : ''}
-      </div>
-      <div class="session-actions">
-        ${session.status === 'offline' ? `<button class="restart-btn" title="Restart session">🔄</button>` : ''}
-        <button class="rename-btn" title="Rename">✏️</button>
-        <button class="delete-btn" title="Delete">🗑️</button>
       </div>
     `
 
     // Click to select and filter
-    el.addEventListener('click', (e) => {
-      // Ignore if clicking action buttons
-      if ((e.target as HTMLElement).closest('.session-actions')) return
+    el.addEventListener('click', () => {
       selectManagedSession(session.id)
     })
 
-    // Rename button
-    el.querySelector('.rename-btn')?.addEventListener('click', (e) => {
+    // Right-click context menu
+    el.addEventListener('contextmenu', (e) => {
+      e.preventDefault()
       e.stopPropagation()
-      const newName = prompt('Enter new name:', session.name)
-      if (newName && newName !== session.name) {
-        renameManagedSession(session.id, newName)
-      }
-    })
 
-    // Delete button
-    el.querySelector('.delete-btn')?.addEventListener('click', (e) => {
-      e.stopPropagation()
-      if (confirm(`Delete session "${session.name}"?`)) {
-        deleteManagedSession(session.id)
-      }
-    })
-
-    // Restart button (only shown for offline sessions)
-    el.querySelector('.restart-btn')?.addEventListener('click', (e) => {
-      e.stopPropagation()
-      restartManagedSession(session.id, session.name)
+      contextMenu?.show(
+        e.clientX,
+        e.clientY,
+        [
+          { key: 'C', label: 'Command', action: 'command' },
+          { key: 'M', label: 'Message', action: 'message' },
+          { key: 'I', label: 'Info', action: 'info' },
+          { key: 'N', label: 'Rename', action: 'rename' },
+          { key: 'R', label: 'Restart', action: 'restart' },
+          { key: 'D', label: `Dismiss "${session.name}"`, action: 'delete', danger: true },
+        ],
+        { zoneId: session.claudeSessionId, managedSessionId: session.id, sessionName: session.name }
+      )
     })
 
     container.appendChild(el)
@@ -324,11 +359,14 @@ function selectManagedSession(sessionId: string | null): void {
   renderManagedSessions()
   // Sound is played in focusSession() when the zone is focused
 
-  // Persist selection to localStorage
+  // Hide zone address panel (only shown in @Vibecraft view)
+  hideZoneAddressPanel()
+
+  // Persist selection to localStorage ('all' means All Sessions view)
   if (sessionId) {
     localStorage.setItem('vibecraft-selected-session', sessionId)
   } else {
-    localStorage.removeItem('vibecraft-selected-session')
+    localStorage.setItem('vibecraft-selected-session', 'all')
   }
 
   // Update feed filter to show only this session's events (or all if null)
@@ -363,10 +401,190 @@ function selectManagedSession(sessionId: string | null): void {
 }
 
 /**
+ * Select the @Vibecraft inbox (operator messages view)
+ */
+function selectVibecraftInbox(): void {
+  state.selectedManagedSession = null
+  localStorage.setItem('vibecraft-selected-session', '@vibecraft')
+
+  // Update UI to show @Vibecraft tab as active
+  document.querySelectorAll('.session-item').forEach(el => el.classList.remove('active'))
+  document.querySelector('.session-item.vibecraft-inbox')?.classList.add('active')
+
+  // Filter feed to show only @Vibecraft messages
+  state.feedManager?.setFilter('@vibecraft')
+
+  // Clear unread badge
+  clearVibecraftUnreadBadge()
+
+  // Switch to overview mode
+  if (state.scene) {
+    state.scene.setOverviewMode()
+  }
+
+  // Show zone address panel for easy addressing
+  showZoneAddressPanel()
+
+  // Update prompt target indicator
+  const targetEl = document.getElementById('prompt-target')
+  if (targetEl) {
+    targetEl.innerHTML = '<span style="color: #a78bfa;">@Vibecraft</span>'
+    targetEl.title = 'Use @SessionName to reply from operator view'
+  }
+}
+
+/**
+ * Track and show unread @Vibecraft messages
+ */
+let vibecraftUnreadCount = 0
+
+function incrementVibecraftUnread(): void {
+  // Only increment if not currently viewing @Vibecraft
+  const currentView = localStorage.getItem('vibecraft-selected-session')
+  if (currentView === '@vibecraft') return
+
+  vibecraftUnreadCount++
+  const badge = document.getElementById('vibecraft-unread-badge')
+  if (badge) {
+    badge.textContent = vibecraftUnreadCount > 9 ? '9+' : String(vibecraftUnreadCount)
+    badge.style.display = 'flex'
+  }
+}
+
+function clearVibecraftUnreadBadge(): void {
+  vibecraftUnreadCount = 0
+  const badge = document.getElementById('vibecraft-unread-badge')
+  if (badge) {
+    badge.style.display = 'none'
+  }
+}
+
+// ============================================================================
+// Zone Address Panel
+// ============================================================================
+
+/**
+ * Show the zone address panel (for @Vibecraft inbox)
+ */
+function showZoneAddressPanel(): void {
+  const panel = document.getElementById('zone-address-panel')
+  if (panel) {
+    panel.classList.remove('hidden')
+    updateZoneAddressPanel()
+  }
+}
+
+/**
+ * Hide the zone address panel
+ */
+function hideZoneAddressPanel(): void {
+  const panel = document.getElementById('zone-address-panel')
+  if (panel) {
+    panel.classList.add('hidden')
+  }
+}
+
+/**
+ * Update the zone address panel with current active zones
+ */
+function updateZoneAddressPanel(): void {
+  const list = document.getElementById('zone-address-list')
+  if (!list) return
+
+  // Keep the @all button, remove dynamic items
+  const allButton = list.querySelector('.zone-address-all')
+  list.innerHTML = ''
+  if (allButton) {
+    list.appendChild(allButton)
+  }
+
+  // Add active zones
+  for (const session of state.managedSessions) {
+    if (!session.claudeSessionId) continue  // Only show linked sessions
+
+    const item = document.createElement('button')
+    item.className = 'zone-address-item'
+    item.dataset.address = `@"${session.name}"`
+    item.dataset.sessionId = session.id
+
+    // Status indicator
+    const statusClass = session.status === 'working' ? 'working'
+      : session.status === 'waiting' ? 'waiting'
+      : session.status === 'offline' ? 'offline'
+      : session.status === 'stopped' ? 'stopped'
+      : 'idle'
+
+    item.dataset.tooltip = `@${session.name}`
+    item.innerHTML = `
+      <span class="zone-address-status ${statusClass}"></span>
+      <span class="zone-address-name">@${session.name}</span>
+    `
+
+    item.addEventListener('click', () => {
+      insertAddressIntoPrompt(item.dataset.address!)
+    })
+
+    // Right-click context menu
+    item.addEventListener('contextmenu', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+
+      contextMenu?.show(
+        e.clientX,
+        e.clientY,
+        [
+          { key: 'C', label: 'Command', action: 'command' },
+          { key: 'M', label: 'Message', action: 'message' },
+          { key: 'I', label: 'Info', action: 'info' },
+          { key: 'N', label: 'Rename', action: 'rename' },
+          { key: 'R', label: 'Restart', action: 'restart' },
+          { key: 'D', label: `Dismiss "${session.name}"`, action: 'delete', danger: true },
+        ],
+        { zoneId: session.claudeSessionId, managedSessionId: session.id, sessionName: session.name }
+      )
+    })
+
+    list.appendChild(item)
+  }
+}
+
+/**
+ * Insert an @address into the prompt input
+ */
+function insertAddressIntoPrompt(address: string): void {
+  const input = document.getElementById('prompt-input') as HTMLTextAreaElement
+  if (!input) return
+
+  // If input is empty or ends with whitespace, just add the address
+  // Otherwise add a space before the address
+  const currentValue = input.value
+  const needsSpace = currentValue.length > 0 && !/\s$/.test(currentValue)
+  const prefix = needsSpace ? ' ' : ''
+
+  input.value = currentValue + prefix + address + ' '
+  input.focus()
+
+  // Trigger input event for auto-resize
+  input.dispatchEvent(new Event('input', { bubbles: true }))
+}
+
+/**
+ * Setup zone address panel event handlers
+ */
+function setupZoneAddressPanel(): void {
+  // Handle @all button click
+  const allButton = document.querySelector('.zone-address-all')
+  if (allButton) {
+    allButton.addEventListener('click', () => {
+      insertAddressIntoPrompt('@all')
+    })
+  }
+}
+
+/**
  * Create a new managed session
  */
 interface SessionFlags {
-  continue?: boolean
   skipPermissions?: boolean
   chrome?: boolean
 }
@@ -463,42 +681,6 @@ async function deleteManagedSession(sessionId: string): Promise<void> {
     state.selectedManagedSession = null
     const targetEl = document.getElementById('prompt-target')
     if (targetEl) targetEl.innerHTML = ''
-  }
-  // Update will be broadcast via WebSocket
-}
-
-/**
- * Restart an offline session
- */
-async function restartManagedSession(sessionId: string, sessionName: string): Promise<void> {
-  // Show feedback while restarting
-  const statusEl = document.getElementById('connection-status')
-  const originalText = statusEl?.textContent
-  if (statusEl) {
-    statusEl.textContent = `Restarting ${sessionName}...`
-    statusEl.className = ''
-  }
-
-  const data = await sessionAPI.restartSession(sessionId)
-
-  if (!data.ok) {
-    console.error('Failed to restart session:', data.error)
-    if (statusEl) {
-      statusEl.textContent = `Failed: ${data.error}`
-      statusEl.className = 'error'
-      setTimeout(() => {
-        statusEl.textContent = originalText || 'Connected'
-        statusEl.className = 'connected'
-      }, 3000)
-    }
-  } else {
-    if (statusEl) {
-      statusEl.textContent = `${sessionName} restarted!`
-      statusEl.className = 'connected'
-      setTimeout(() => {
-        statusEl.textContent = originalText || 'Connected'
-      }, 2000)
-    }
   }
   // Update will be broadcast via WebSocket
 }
@@ -602,11 +784,13 @@ function setupManagedSessions(): void {
           const basename = cwd.replace(/\/+$/, '').split('/').pop() || ''
           if (basename) {
             // Check for duplicate names and add suffix if needed
-            let name = basename
+            // Strip existing suffix like "-2" if present, then find next available
+            const stripped = basename.replace(/-\d+$/, '')
+            let name = stripped
             let suffix = 1
             while (state.managedSessions.some(s => s.name === name)) {
               suffix++
-              name = `${basename} ${suffix}`
+              name = `${stripped}-${suffix}`
             }
             nameInput.value = name
             nameInput.dataset.autoFilled = 'true'
@@ -631,12 +815,10 @@ function setupManagedSessions(): void {
     const cwd = cwdInput?.value.trim() || undefined
 
     // Read flag checkboxes
-    const continueCheck = document.getElementById('session-opt-continue') as HTMLInputElement
     const skipPermsCheck = document.getElementById('session-opt-skip-perms') as HTMLInputElement
     const chromeCheck = document.getElementById('session-opt-chrome') as HTMLInputElement
 
     const flags: SessionFlags = {
-      continue: continueCheck?.checked ?? true,
       skipPermissions: skipPermsCheck?.checked ?? true,
       chrome: chromeCheck?.checked ?? false,
     }
@@ -725,6 +907,14 @@ function setupManagedSessions(): void {
     })
   }
 
+  // "@Vibecraft" inbox click handler
+  const vibecraftItem = document.querySelector('.session-item.vibecraft-inbox')
+  if (vibecraftItem) {
+    vibecraftItem.addEventListener('click', () => {
+      selectVibecraftInbox()
+    })
+  }
+
   // Initial render
   renderManagedSessions()
 }
@@ -740,8 +930,24 @@ function handleContextMenuAction(action: string, context: ContextMenuContext): v
     openNewSessionModal({ x: context.worldPosition.x, z: context.worldPosition.z })
   } else if (action === 'command' && context.zoneId) {
     showZoneCommand(context.zoneId)
+  } else if (action === 'message' && context.zoneId) {
+    showSendMessageModal(context.zoneId)
   } else if (action === 'info' && context.zoneId) {
     showZoneInfo(context.zoneId)
+  } else if (action === 'rename' && context.managedSessionId) {
+    const currentName = (context.sessionName as string) || ''
+    showTextLabelModal({
+      title: 'Rename Zone',
+      placeholder: 'Enter new name...',
+      initialText: currentName,
+      maxLength: 100,
+    }).then(newName => {
+      if (newName && newName !== currentName) {
+        renameManagedSession(context.managedSessionId as string, newName)
+      }
+    })
+  } else if (action === 'restart' && context.zoneId) {
+    restartZoneWithResume(context.zoneId)
   } else if (action === 'delete' && context.zoneId) {
     deleteZoneBySessionId(context.zoneId)
   } else if (action === 'create_text_tile' && context.hexPosition) {
@@ -803,6 +1009,70 @@ function showZoneCommand(sessionId: string): void {
       return sendPromptToManagedSession(prompt, id)
     },
   })
+}
+
+/**
+ * Show modal for sending an inter-instance message to a session
+ */
+async function showSendMessageModal(sessionId: string): Promise<void> {
+  // Find the managed session
+  const managed = state.managedSessions.find(s => s.claudeSessionId === sessionId)
+  if (!managed) {
+    console.warn('No managed session found for zone:', sessionId)
+    return
+  }
+
+  // Get the target session name
+  const targetName = managed.name
+
+  // Ask which session to send FROM
+  // For now, use the focused session or first available session
+  let sourceSession: typeof state.managedSessions[0] | undefined
+  if (state.focusedSessionId) {
+    sourceSession = state.managedSessions.find(s => s.claudeSessionId === state.focusedSessionId)
+  }
+  // If no focused session, use the first non-target session that's online
+  if (!sourceSession) {
+    sourceSession = state.managedSessions.find(s =>
+      s.id !== managed.id && s.status !== 'offline'
+    )
+  }
+
+  if (!sourceSession) {
+    showToast('No source session available to send from', { type: 'warning' })
+    return
+  }
+
+  // Show text input modal
+  const message = await showTextLabelModal({
+    title: `Send Message to ${targetName}`,
+    placeholder: `Type your message here...\nThis will be sent from ${sourceSession.name}`,
+    maxLength: 2000,
+  })
+
+  if (!message?.trim()) return
+
+  // Send the message via API
+  try {
+    const response = await fetch(`${API_URL}/sessions/${sourceSession.id}/message`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetSession: targetName,
+        message: message.trim(),
+      }),
+    })
+
+    const result = await response.json()
+    if (!result.ok) {
+      showToast(`Failed to send message: ${result.error}`, { type: 'error' })
+    } else {
+      showToast(`Message sent to ${targetName}`, { type: 'success' })
+    }
+  } catch (e) {
+    console.error('Failed to send message:', e)
+    showToast('Failed to send message', { type: 'error' })
+  }
 }
 
 /**
@@ -868,6 +1138,98 @@ async function deleteTextTile(tileId: string): Promise<void> {
 }
 
 /**
+ * Restart a zone while preserving conversation context
+ * Uses claude --resume to maintain conversation history
+ */
+function restartZoneWithResume(zoneId: string): void {
+  // Find the managed session for this zone
+  const managedSession = state.managedSessions.find(
+    s => s.claudeSessionId === zoneId
+  )
+
+  if (!managedSession) {
+    showToast('No managed session found for zone', { type: 'warning' })
+    return
+  }
+
+  if (!managedSession.claudeSessionId) {
+    showToast('Session has no Claude session ID to resume', { type: 'warning' })
+    return
+  }
+
+  // Show styled confirmation modal
+  showRestartConfirmModal({
+    session: managedSession,
+    onConfirm: async () => {
+      // Visual feedback: darken zone and show notification
+      if (state.scene && managedSession.claudeSessionId) {
+        state.scene.setZoneStatus(managedSession.claudeSessionId, 'restarting')
+        state.scene.zoneNotifications.show(managedSession.claudeSessionId, {
+          text: 'Restarting...',
+          icon: '🔄',
+          style: 'info',
+          duration: 10, // Will be cleared on completion
+        })
+      }
+
+      showToast(`Restarting ${managedSession.name}...`, { type: 'info' })
+
+      try {
+        const response = await fetch(`${API_URL}/sessions/${managedSession.id}/restart-with-resume`, {
+          method: 'POST',
+        })
+
+        const result = await response.json()
+
+        // Helper to show floating notification once the NEW zone exists
+        const showZoneNotification = (
+          text: string,
+          icon: string,
+          style: 'success' | 'error' | 'info',
+          duration: number
+        ) => {
+          const zoneId = managedSession.claudeSessionId
+          if (!zoneId || !state.scene) return
+
+          // Wait for old zone to be removed and new zone to be created
+          // The zone gets recreated during restart, so we delay before polling
+          setTimeout(() => {
+            let attempts = 0
+            const maxAttempts = 20 // 2 seconds max after initial delay
+            const poll = setInterval(() => {
+              attempts++
+              const zone = state.scene?.getZone(zoneId)
+              // Look for a zone that's either entering (new) or fully ready
+              if (zone) {
+                clearInterval(poll)
+                state.scene!.zoneNotifications.show(zoneId, { text, icon, style, duration })
+              } else if (attempts >= maxAttempts) {
+                clearInterval(poll)
+                console.log('Zone not found for notification after restart')
+              }
+            }, 100)
+          }, 800) // Wait for zone removal/recreation cycle
+        }
+
+        if (result.ok) {
+          showToast(`${managedSession.name} restarted successfully`, { type: 'success' })
+          showZoneNotification('Restarted', '✓', 'success', 6)
+        } else {
+          showToast(`Restart failed: ${result.error}`, { type: 'error' })
+          showZoneNotification('Restart failed', '✗', 'error', 6)
+        }
+      } catch (e) {
+        console.error('Failed to restart zone:', e)
+        showToast('Failed to restart zone', { type: 'error' })
+      }
+    },
+    onCancel: () => {
+      // User cancelled, nothing to do
+    },
+  })
+}
+
+/**
  * Delete a zone (finds the managed session and deletes it)
  */
 async function deleteZoneBySessionId(zoneId: string): Promise<void> {
@@ -888,6 +1250,7 @@ async function deleteZoneBySessionId(zoneId: string): Promise<void> {
 function setupContextMenu(): void {
   contextMenu = new ContextMenu({
     onAction: handleContextMenuAction,
+    dismissDistance: 300, // Increased from default 150 for easier menu usage
   })
 }
 
@@ -911,6 +1274,10 @@ function setupClickToPrompt(): void {
   // Draw mode drag painting state
   let isDrawModeDragging = false
   const paintedThisDrag = new Set<string>()  // Track hexes painted during current drag
+
+  // Zone drag state
+  let zoneDragPending: { sessionId: string; timeoutId: ReturnType<typeof setTimeout> } | null = null
+  const ZONE_DRAG_THRESHOLD = 200  // ms - hold time before drag starts
 
   // Debounced save for hex art persistence (includes zone elevations)
   let hexArtSaveTimer: ReturnType<typeof setTimeout> | null = null
@@ -1003,6 +1370,25 @@ function setupClickToPrompt(): void {
           state.scene!.spawnClickPulse(point.x, point.z, 0x4ac8e8, pulseY)
         }
       }
+      return
+    }
+
+    // Start tracking potential zone drag (left click on zone)
+    if (event.button === 0 && !drawMode.isEnabled()) {
+      raycastFromMouse(event)
+      const clickedZone = findClickedZone()
+      if (clickedZone) {
+        // Use timeout to start drag after threshold - doesn't depend on mousemove
+        const timeoutId = setTimeout(() => {
+          if (zoneDragPending && state.scene && !state.scene.isDraggingZone()) {
+            state.scene.startZoneDrag(clickedZone)
+            if (state.soundEnabled) {
+              soundManager.play('click')
+            }
+          }
+        }, ZONE_DRAG_THRESHOLD)
+        zoneDragPending = { sessionId: clickedZone, timeoutId }
+      }
     }
   })
 
@@ -1012,33 +1398,57 @@ function setupClickToPrompt(): void {
       isDrawModeDragging = false
       paintedThisDrag.clear()
     }
+    // Cancel zone drag if released outside canvas
+    if (state.scene?.isDraggingZone()) {
+      state.scene.completeZoneDrag(false)
+    }
+    if (zoneDragPending) {
+      clearTimeout(zoneDragPending.timeoutId)
+      zoneDragPending = null
+    }
   })
 
   // Draw mode drag painting on mousemove
   state.scene.renderer.domElement.addEventListener('mousemove', (event) => {
-    if (!state.scene || !isDrawModeDragging || !drawMode.isEnabled()) return
+    if (!state.scene) return
 
-    raycastFromMouse(event)
-    if (state.scene.worldFloor) {
-      // Check both floor and painted hexes (for painting on top of existing)
-      const floorIntersects = raycaster.intersectObject(state.scene.worldFloor)
-      const paintedHexMeshes = state.scene.getPaintedHexMeshes()
-      const paintedIntersects = paintedHexMeshes.length > 0
-        ? raycaster.intersectObjects(paintedHexMeshes)
-        : []
+    // Draw mode painting
+    if (isDrawModeDragging && drawMode.isEnabled()) {
+      raycastFromMouse(event)
+      if (state.scene.worldFloor) {
+        // Check both floor and painted hexes (for painting on top of existing)
+        const floorIntersects = raycaster.intersectObject(state.scene.worldFloor)
+        const paintedHexMeshes = state.scene.getPaintedHexMeshes()
+        const paintedIntersects = paintedHexMeshes.length > 0
+          ? raycaster.intersectObjects(paintedHexMeshes)
+          : []
 
-      const allIntersects = [...floorIntersects, ...paintedIntersects]
-        .sort((a, b) => a.distance - b.distance)
+        const allIntersects = [...floorIntersects, ...paintedIntersects]
+          .sort((a, b) => a.distance - b.distance)
 
-      if (allIntersects.length > 0) {
-        const point = allIntersects[0].point
-        const hex = state.scene.hexGrid.cartesianToHex(point.x, point.z)
-        paintWithBrush(hex, true)
+        if (allIntersects.length > 0) {
+          const point = allIntersects[0].point
+          const hex = state.scene.hexGrid.cartesianToHex(point.x, point.z)
+          paintWithBrush(hex, true)
+        }
+      }
+      return
+    }
+
+    // Update active zone drag
+    if (state.scene.isDraggingZone()) {
+      raycastFromMouse(event)
+      if (state.scene.worldFloor) {
+        const floorIntersects = raycaster.intersectObject(state.scene.worldFloor)
+        if (floorIntersects.length > 0) {
+          const point = floorIntersects[0].point
+          state.scene.updateZoneDrag(point.x, point.z)
+        }
       }
     }
   })
 
-  // Left-click handler
+  // Left-click handler (button 0 only - ignore right-click which shows context menu)
   state.scene.renderer.domElement.addEventListener('mouseup', (event) => {
     // Stop draw mode dragging
     if (isDrawModeDragging) {
@@ -1046,7 +1456,61 @@ function setupClickToPrompt(): void {
       paintedThisDrag.clear()
     }
 
+    // Only handle left-click (button 0) - right-click is handled by contextmenu
+    if (event.button !== 0) return
+
     if (!state.scene || !mouseDownPos) return
+
+    // Handle zone drag completion
+    if (state.scene.isDraggingZone()) {
+      raycastFromMouse(event)
+      let targetHex: { q: number; r: number } | undefined
+      if (state.scene.worldFloor) {
+        const floorIntersects = raycaster.intersectObject(state.scene.worldFloor)
+        if (floorIntersects.length > 0) {
+          const point = floorIntersects[0].point
+          targetHex = state.scene.hexGrid.cartesianToHex(point.x, point.z)
+        }
+      }
+
+      const dragZoneId = state.scene.getDragZoneId()
+      const newHex = state.scene.completeZoneDrag(!!targetHex, targetHex)
+
+      if (newHex && dragZoneId) {
+        // Save new position to server
+        const managed = state.managedSessions.find(s => s.claudeSessionId === dragZoneId)
+        if (managed) {
+          saveZonePosition(managed.id, newHex)
+          console.log(`Saved zone position for "${managed.name}" at`, newHex)
+        }
+
+        // Move Claude avatar to new zone center
+        const sessionState = state.sessions.get(dragZoneId)
+        if (sessionState?.zone) {
+          const centerStation = sessionState.zone.stations.get('center')
+          if (centerStation) {
+            sessionState.claude.moveToPosition(centerStation.position, 'center')
+          }
+        }
+
+        if (state.soundEnabled) {
+          soundManager.play('success', { zoneId: dragZoneId })
+        }
+      }
+
+      if (zoneDragPending) {
+        clearTimeout(zoneDragPending.timeoutId)
+        zoneDragPending = null
+      }
+      mouseDownPos = null
+      return
+    }
+
+    // Clear zone drag pending
+    if (zoneDragPending) {
+      clearTimeout(zoneDragPending.timeoutId)
+      zoneDragPending = null
+    }
 
     // Check if this was a drag (mouse moved too much)
     const dx = event.clientX - mouseDownPos.x
@@ -1185,20 +1649,23 @@ function setupClickToPrompt(): void {
     const sessionId = findClickedZone()
 
     if (sessionId) {
-      // Find the managed session name for display
+      // Find the managed session for display and context
       const managed = state.managedSessions.find(s => s.claudeSessionId === sessionId)
       const zoneName = managed?.name || sessionId.slice(0, 8)
 
-      // Show context menu with command, info, and delete options
+      // Show context menu with command, message, info, rename, restart, and delete options
       contextMenu?.show(
         event.clientX,
         event.clientY,
         [
           { key: 'C', label: `Command`, action: 'command' },
+          { key: 'M', label: `Message`, action: 'message' },
           { key: 'I', label: `Info`, action: 'info' },
+          { key: 'N', label: `Rename`, action: 'rename' },
+          { key: 'R', label: `Restart`, action: 'restart' },
           { key: 'D', label: `Dismiss "${zoneName}"`, action: 'delete', danger: true },
         ],
-        { zoneId: sessionId }
+        { zoneId: sessionId, managedSessionId: managed?.id, sessionName: zoneName }
       )
     }
   })
@@ -1364,15 +1831,14 @@ function getOrCreateSession(sessionId: string): SessionState | null {
   // (so we can get the hint position from it)
   const linkedManagedSession = tryLinkToManagedSession(sessionId)
 
-  // Look up hint position: first check saved zone position, then pending hints
+  // Look up zone position: first check saved position (exact), then pending hints
+  let exactHexCoord: { q: number; r: number } | undefined
   let hintPosition: { x: number; z: number } | undefined
   if (linkedManagedSession) {
-    // Check for saved zone position from server
+    // Check for saved zone position from server (use exact coord to avoid drift)
     if (linkedManagedSession.zonePosition) {
-      // Convert hex coords back to cartesian for hint
-      const cartesian = state.scene.hexGrid.axialToCartesian(linkedManagedSession.zonePosition)
-      hintPosition = { x: cartesian.x, z: cartesian.z }
-      console.log(`Restoring zone position for "${linkedManagedSession.name}" at hex`, linkedManagedSession.zonePosition)
+      exactHexCoord = linkedManagedSession.zonePosition
+      console.log(`Restoring zone position for "${linkedManagedSession.name}" at exact hex`, exactHexCoord)
     } else {
       // Fall back to pending hints (from modal click)
       hintPosition = pendingZoneHints.get(linkedManagedSession.name)
@@ -1382,8 +1848,8 @@ function getOrCreateSession(sessionId: string): SessionState | null {
     }
   }
 
-  // Create zone in the 3D scene with direction-aware placement
-  const zone = state.scene.createZone(sessionId, { hintPosition })
+  // Create zone in the 3D scene - use exact coord if restoring, otherwise hint/spiral
+  const zone = state.scene.createZone(sessionId, { exactHexCoord, hintPosition })
 
   // Clean up pending zone now that real zone exists
   if (linkedManagedSession) {
@@ -1775,6 +2241,14 @@ function handleEvent(event: ClaudeEvent) {
   state.timelineManager?.add(event, eventColor)
   state.feedManager?.add(event, eventColor)
 
+  // Track unread @Vibecraft messages
+  if (event.type === 'inter_instance_message') {
+    const msgEvent = event as InterInstanceMessageEvent
+    if (msgEvent.sourceSessionId === 'vibecraft' || msgEvent.targetSessionId === 'vibecraft') {
+      incrementVibecraftUnread()
+    }
+  }
+
   // Skip 3D scene updates for unlinked sessions
   if (!session) {
     return
@@ -1795,6 +2269,9 @@ function handleEvent(event: ClaudeEvent) {
   switch (event.type) {
     case 'pre_tool_use': {
       const e = event as PreToolUseEvent
+
+      // Track current tool for output streaming
+      state.currentTools.set(event.sessionId, e.tool)
 
       // [Sound, character movement, context text handled by EventBus]
       // [Thinking indicator handled by EventBus: feedHandlers.ts]
@@ -1845,14 +2322,33 @@ function handleEvent(event: ClaudeEvent) {
         hideQuestionModal()
       }
 
+      // Clear station labels (context + heartbeat output) when tool completes
+      if (state.scene) {
+        const station = getStationForTool(e.tool)
+        if (station !== 'center') {
+          state.scene.setStationContext(station, null, event.sessionId)
+          state.scene.setStationOutput(station, null, event.sessionId)
+        }
+      }
+
       updateStats()
       updateActivity(e.success ? `${e.tool} complete` : `${e.tool} failed`)
       break
     }
 
     case 'stop': {
+      const stopEvent = event as import('../shared/types').StopEvent
       // [Sound, character, context, zone status handled by EventBus]
       // [Thinking indicator handled by EventBus: feedHandlers.ts]
+
+      // Clear current tool tracking
+      state.currentTools.delete(event.sessionId)
+
+      // Track if response was addressed (for AttentionSystem to check on status change)
+      const managedSession = state.managedSessions.find(s => s.claudeSessionId === event.sessionId)
+      if (managedSession && state.attentionSystem) {
+        state.attentionSystem.setAddressedResponse(managedSession.id, stopEvent.hasAddressedResponse ?? false)
+      }
 
       // Update UI badge (zone attention set by zoneHandlers)
       updateAttentionBadge()
@@ -1899,8 +2395,6 @@ function handleEvent(event: ClaudeEvent) {
 // Prompt Submission
 // ============================================================================
 
-const PROMPT_URL = `${API_URL}/prompt`
-const CANCEL_URL = `${API_URL}/cancel`
 const CONFIG_URL = `${API_URL}/config`
 
 async function fetchConfig() {
@@ -1920,7 +2414,7 @@ async function fetchConfig() {
  * Interrupt (Ctrl+C) the currently selected session
  * Called from keyboard shortcut handler
  */
-async function interruptSession(sessionName: string): Promise<void> {
+async function interruptSession(sessionId: string, sessionName: string): Promise<void> {
   // Show toast immediately
   toast.info(`Interrupt sent to ${sessionName}`, {
     icon: '⛔',
@@ -1929,8 +2423,7 @@ async function interruptSession(sessionName: string): Promise<void> {
   })
 
   try {
-    const response = await fetch(CANCEL_URL, { method: 'POST' })
-    const data = await response.json()
+    const data = await sessionAPI.cancelSession(sessionId)
 
     if (!data.ok) {
       toast.error(data.error || 'Interrupt failed', {
@@ -2034,13 +2527,22 @@ function setupPromptForm() {
   // Cancel button handler
   if (cancelBtn) {
     cancelBtn.addEventListener('click', async () => {
+      // Get the currently selected session
+      const sessionId = state.selectedManagedSession
+      if (!sessionId) {
+        if (status) {
+          status.textContent = 'No session selected'
+          status.className = 'error'
+        }
+        return
+      }
+
       if (status) {
         status.textContent = 'Cancelling...'
         status.className = ''
       }
       try {
-        const response = await fetch(CANCEL_URL, { method: 'POST' })
-        const data = await response.json()
+        const data = await sessionAPI.cancelSession(sessionId)
         if (status) {
           if (data.ok) {
             status.textContent = 'Cancelled!'
@@ -2105,41 +2607,48 @@ function setupPromptForm() {
           status.textContent = data.error || 'Failed to send'
           status.className = 'error'
         }
-      } else {
-        // Legacy: send to default tmux session
-        const response = await fetch(PROMPT_URL, {
+      } else if (prompt.trim().startsWith('@')) {
+        // "All Sessions" view with @mention - route via Vibecraft identity
+        const response = await fetch(`${API_URL}/vibecraft/message`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prompt, send }),
+          body: JSON.stringify({ message: prompt.trim() }),
         })
-        data = await response.json()
+        const vibecraftData = await response.json() as {
+          ok: boolean
+          error?: string
+          broadcast?: boolean
+          recipientCount?: number
+          targetName?: string
+        }
+        data = vibecraftData
 
-        if (data.ok) {
-          // Add to history and reset navigation
+        if (vibecraftData.ok) {
           state.promptHistory.push(prompt)
           state.historyIndex = -1
           state.historyDraft = ''
           input.value = ''
-          input.style.height = 'auto' // Reset height after submit
+          input.style.height = 'auto'
           state.feedManager?.scrollToBottom()
           if (status) {
-            if (data.sent) {
-              status.textContent = 'Sent to Claude!'
-            } else if (data.tmuxError) {
-              status.textContent = `Saved (tmux error: ${data.tmuxError})`
-              status.className = 'error'
-              return
-            } else {
-              status.textContent = `Saved to ${data.saved}`
-            }
+            status.textContent = vibecraftData.broadcast
+              ? `Broadcast to ${vibecraftData.recipientCount} session(s)`
+              : `Sent to ${vibecraftData.targetName || 'session'}`
             status.className = 'success'
           }
         } else {
           if (status) {
-            status.textContent = data.error || 'Failed to send'
+            status.textContent = vibecraftData.error || 'Failed to send'
             status.className = 'error'
           }
         }
+      } else {
+        // No session selected and not an @mention - show error
+        if (status) {
+          status.textContent = 'Select a session or use @mention'
+          status.className = 'error'
+        }
+        data = { ok: false, error: 'No session selected' }
       }
     } catch (error) {
       if (status) {
@@ -2430,6 +2939,66 @@ function setupSettingsModal(): void {
     closeModal()
   })
 
+  // Reset tokens button
+  const resetTokensBtn = document.getElementById('settings-reset-tokens')
+  resetTokensBtn?.addEventListener('click', async () => {
+    const confirmed = window.confirm(
+      'Reset all token counters to zero?\n\n' +
+      'This will clear cumulative token usage for all sessions.'
+    )
+    if (!confirmed) return
+
+    try {
+      const response = await fetch(`${API_URL}/tokens/reset`, { method: 'POST' })
+      if (response.ok) {
+        showToast('Token counters reset', { type: 'success' })
+      } else {
+        showToast('Failed to reset tokens', { type: 'error' })
+      }
+    } catch (e) {
+      console.error('Failed to reset tokens:', e)
+      showToast('Failed to reset tokens', { type: 'error' })
+    }
+    closeModal()
+  })
+
+  // Shutdown server button
+  const shutdownBtn = document.getElementById('settings-shutdown-server')
+  shutdownBtn?.addEventListener('click', async () => {
+    // Confirm before shutdown
+    const confirmed = window.confirm(
+      'Are you sure you want to shutdown the server?\n\n' +
+      'This will:\n' +
+      '• Gracefully exit all Claude sessions\n' +
+      '• Clean up any stray processes\n' +
+      '• Stop the Vibecraft server\n\n' +
+      'You can restart the server later and sessions will be restored.'
+    )
+
+    if (!confirmed) return
+
+    closeModal()
+    showToast('Shutting down server...', { type: 'info', duration: 10000 })
+
+    try {
+      const response = await fetch(`${API_URL}/shutdown`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ killTmux: true, exitServer: true })
+      })
+
+      const result = await response.json()
+      if (result.ok) {
+        showToast('Server shutdown complete', { type: 'success' })
+      } else {
+        showToast(`Shutdown failed: ${result.error || result.message}`, { type: 'error' })
+      }
+    } catch (e) {
+      // Expected - server will close connection during shutdown
+      showToast('Server has stopped', { type: 'info' })
+    }
+  })
+
   // Escape to close
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && modal.classList.contains('visible')) {
@@ -2564,6 +3133,16 @@ function init() {
   // Create scene (zones and Claudes created dynamically per session)
   state.scene = new WorkshopScene(container)
 
+  // Expose for debugging (access via console: vibecraft.scene, vibecraft.renderer)
+  ;(window as unknown as Record<string, unknown>).vibecraft = {
+    scene: state.scene,
+    get renderer() { return state.scene?.getRenderer() },
+    get info() {
+      const r = state.scene?.getRenderer()
+      return r ? { geometries: r.info.memory.geometries, textures: r.info.memory.textures, calls: r.info.render.calls, triangles: r.info.render.triangles, points: r.info.render.points } : null
+    }
+  }
+
   // Set up spatial audio resolvers
   soundManager.setZonePositionResolver((zoneId: string) => {
     return state.scene?.getZoneWorldPosition(zoneId) ?? null
@@ -2622,6 +3201,15 @@ function init() {
   // Initialize feed manager
   state.feedManager = new FeedManager()
   state.feedManager.setupScrollButton()
+  state.feedManager.setSessionNameResolver((sessionId) => {
+    const session = state.managedSessions.find(s => s.claudeSessionId === sessionId)
+    return session?.name || null
+  })
+
+  // Set up reply callback for messages in @Vibecraft inbox
+  state.feedManager.onReplyClick = (address: string) => {
+    insertAddressIntoPrompt(address)
+  }
 
   // Register EventBus handlers (decoupled event handling)
   registerAllHandlers()
@@ -2672,19 +3260,28 @@ function init() {
     }
   })
 
-  // Handle token updates
+  // Handle token updates - display global total across all sessions
   state.client.onTokens((data) => {
-    // Update feed panel stat
-    const tokensEl = document.getElementById('stat-tokens')
-    if (tokensEl) {
-      tokensEl.textContent = data.cumulative.toLocaleString()
-    }
-    // Update top-left HUD with formatted display
-    const tokenCounter = document.getElementById('token-counter')
-    if (tokenCounter) {
-      tokenCounter.textContent = `⚡ ${formatTokens(data.cumulative)}`
-      tokenCounter.title = `${data.cumulative.toLocaleString()} tokens used`
-    }
+    // Store per-session token data (kept for potential future use)
+    state.sessionTokens.set(data.session, {
+      current: data.current,
+      cumulative: data.cumulative,
+    })
+
+    // Display global total from server
+    updateTokenDisplay(data.total)
+  })
+
+  // Handle token reset
+  state.client.onTokensReset(() => {
+    state.sessionTokens.clear()
+    updateTokenDisplay(0)
+  })
+
+  // Handle hook-based permission requests
+  state.client.onPermissionRequest((event) => {
+    console.log('[PermissionRequest] Hook-based permission:', event.tool, event.requestId)
+    showHookPermissionModal(event.sessionId, event.tool, event.toolInput, event.requestId)
   })
 
   // Handle managed sessions updates
@@ -2692,66 +3289,160 @@ function init() {
     // Reconcile local link map with server's authoritative data
     // Server is the source of truth for session linking
     claudeToManagedLink.clear()
+
+    // ========================================================================
+    // Two-Phase Zone Creation
+    // ========================================================================
+    // Problem: Without pre-populating occupancy, sessions processed in arbitrary
+    // order can steal each other's saved positions. If Session B (saved at center)
+    // is processed before Session A (also saved at center), Session A gets bumped.
+    //
+    // Solution:
+    // Phase 1: Pre-populate hex grid with ALL saved positions (reserve cells)
+    // Phase 2: Create zones - saved positions use exactHexCoord, others use spiral
+
+    if (state.scene) {
+      // Phase 1: Reserve all saved positions BEFORE creating any zones
+      const sessionsToCreate: Array<{
+        session: ManagedSession;
+        exactHexCoord?: { q: number; r: number };
+        hintPosition?: { x: number; z: number };
+      }> = []
+
+      for (const session of sessions) {
+        if (!session.claudeSessionId) continue
+        if (state.scene.zones.has(session.claudeSessionId)) continue // Already exists
+
+        if (session.zonePosition) {
+          // Check if a zone already exists at this position (restart case)
+          // If so, rekey it to the new claudeSessionId instead of creating new
+          let rekeyed = false
+          for (const [existingZoneId] of state.scene.zones) {
+            const existingPos = state.scene.getZoneHexPosition(existingZoneId)
+            if (existingPos &&
+                existingPos.q === session.zonePosition.q &&
+                existingPos.r === session.zonePosition.r) {
+              // Found existing zone at this position - rekey it
+              if (state.scene.rekeyZone(existingZoneId, session.claudeSessionId)) {
+                console.log(`Rekeyed zone for restarted session "${session.name}"`)
+                // Also update the state.sessions map
+                const existingState = state.sessions.get(existingZoneId)
+                if (existingState) {
+                  state.sessions.delete(existingZoneId)
+                  state.sessions.set(session.claudeSessionId, existingState)
+                }
+                rekeyed = true
+                break
+              }
+            }
+          }
+          if (rekeyed) continue // Don't create a new zone
+
+          // Pre-populate occupancy for saved position
+          if (!state.scene.hexGrid.isOccupied(session.zonePosition)) {
+            state.scene.hexGrid.occupy(session.zonePosition, session.claudeSessionId)
+          }
+          sessionsToCreate.push({
+            session,
+            exactHexCoord: session.zonePosition,
+          })
+        } else {
+          // No saved position - will use hint or spiral
+          const pendingHint = pendingZoneHints.get(session.name)
+          if (pendingHint) {
+            pendingZoneHints.delete(session.name)
+          }
+          sessionsToCreate.push({
+            session,
+            hintPosition: pendingHint,
+          })
+        }
+      }
+
+      // Reconstruct spiral index to continue from highest occupied position
+      if (sessionsToCreate.length > 0) {
+        state.scene.hexGrid.reconstructSpiralIndex()
+      }
+
+      // Phase 2: Create zones with correct positioning
+      for (const { session, exactHexCoord, hintPosition } of sessionsToCreate) {
+        const zone = state.scene.createZone(session.claudeSessionId!, {
+          exactHexCoord,
+          hintPosition,
+        })
+
+        if (exactHexCoord) {
+          console.log(`Restored zone for "${session.name}" at saved position`, exactHexCoord)
+        } else {
+          console.log(`Created zone for session "${session.name}" (no saved position)`)
+        }
+
+        // Play zone creation sound
+        if (state.soundEnabled) {
+          soundManager.play('zone_create', { zoneId: session.claudeSessionId })
+        }
+
+        // Clean up pending zone now that real zone exists
+        const pendingZoneId = pendingZonesToCleanup.get(session.name)
+        if (pendingZoneId) {
+          state.scene.removePendingZone(pendingZoneId)
+          pendingZonesToCleanup.delete(session.name)
+          // Clear the timeout since zone was created successfully
+          const timeoutId = pendingZoneTimeouts.get(pendingZoneId)
+          if (timeoutId) {
+            clearTimeout(timeoutId)
+            pendingZoneTimeouts.delete(pendingZoneId)
+          }
+        }
+
+        // Create Claude entity for this zone
+        const claude = new Claude(state.scene, {
+          color: zone.color,
+          startStation: 'center',
+        })
+        const centerStation = zone.stations.get('center')
+        if (centerStation) {
+          claude.mesh.position.copy(centerStation.position)
+        }
+
+        const subagents = new SubagentManager(state.scene)
+
+        const sessionState: SessionState = {
+          claude,
+          subagents,
+          zone,
+          color: zone.color,
+          stats: {
+            toolsUsed: 0,
+            filesTouched: new Set(),
+            activeSubagents: 0,
+          },
+        }
+        state.sessions.set(session.claudeSessionId!, sessionState)
+
+        // Update zone label with session name
+        const keybindIndex = sessions.indexOf(session)
+        const keybind = keybindIndex >= 0 ? getSessionKeybind(keybindIndex) : undefined
+        state.scene.updateZoneLabel(session.claudeSessionId!, session.name, keybind)
+      }
+    }
+
+    // Reconcile link map for ALL sessions (including existing zones)
     for (const session of sessions) {
       if (session.claudeSessionId) {
         claudeToManagedLink.set(session.claudeSessionId, session.id)
 
-        // Proactively create zone if it doesn't exist yet
-        // This handles sessions that have no recent events in history
-        if (state.scene && !state.scene.zones.has(session.claudeSessionId)) {
-          // Use saved position if available
-          let hintPosition: { x: number; z: number } | undefined
-          if (session.zonePosition) {
-            const cartesian = state.scene.hexGrid.axialToCartesian(session.zonePosition)
-            hintPosition = { x: cartesian.x, z: cartesian.z }
-            console.log(`Restoring zone for "${session.name}" at saved position`, session.zonePosition)
-          } else {
-            console.log(`Creating zone for session "${session.name}" (no recent events in history)`)
-          }
-          const zone = state.scene.createZone(session.claudeSessionId, { hintPosition })
-
-          // Play zone creation sound
-          if (state.soundEnabled) {
-            soundManager.play('zone_create', { zoneId: session.claudeSessionId })
-          }
-
-          // Create Claude entity for this zone
-          const claude = new Claude(state.scene, {
-            color: zone.color,
-            startStation: 'center',
-          })
-          const centerStation = zone.stations.get('center')
-          if (centerStation) {
-            claude.mesh.position.copy(centerStation.position)
-          }
-
-          const subagents = new SubagentManager(state.scene)
-
-          const sessionState: SessionState = {
-            claude,
-            subagents,
-            zone,
-            color: zone.color,
-            stats: {
-              toolsUsed: 0,
-              filesTouched: new Set(),
-              activeSubagents: 0,
-            },
-          }
-          state.sessions.set(session.claudeSessionId, sessionState)
-
-          // Update zone label with session name
-          const keybindIndex = sessions.indexOf(session)
-          const keybind = keybindIndex >= 0 ? getSessionKeybind(keybindIndex) : undefined
-          state.scene.updateZoneLabel(session.claudeSessionId, session.name, keybind)
-        }
-
         // Update zone floor status based on session status
+        // Preserve attention state - don't overwrite if zone needs attention
+        // Check BOTH attentionSystem (for modals) AND zone.attentionReason (for stop events)
         if (state.scene) {
-          // Map managed session status to zone status
+          const zone = state.scene.getZone(session.claudeSessionId)
           const zoneStatus = session.status === 'working' ? 'working'
             : session.status === 'waiting' ? 'waiting'
             : session.status === 'offline' ? 'offline'
+            : session.status === 'stopped' ? 'stopped'
+            : zone?.attentionReason ? 'attention'  // Zone has attention (stop event, question, etc.)
+            : state.attentionSystem?.needsAttention(session.id) ? 'attention'  // Modal queue
             : 'idle'
           state.scene.setZoneStatus(session.claudeSessionId, zoneStatus)
         }
@@ -2759,13 +3450,29 @@ function init() {
     }
 
     // Clean up orphaned zones (zones not linked to any managed session)
+    // But preserve zones that belong to restarting sessions (no claudeSessionId yet but has zonePosition)
     if (state.scene) {
       const activeClaudeIds = new Set(
         sessions.map(s => s.claudeSessionId).filter(Boolean)
       )
+      // Build a set of zone positions that belong to sessions awaiting re-link (restarting)
+      const restartingZonePositions = new Set(
+        sessions
+          .filter(s => !s.claudeSessionId && s.zonePosition)
+          .map(s => `${s.zonePosition!.q},${s.zonePosition!.r}`)
+      )
       const zonesToDelete: string[] = []
       for (const [zoneId] of state.scene.zones) {
         if (!activeClaudeIds.has(zoneId)) {
+          // Check if this zone's position matches a restarting session
+          const zoneHexPos = state.scene.getZoneHexPosition(zoneId)
+          if (zoneHexPos) {
+            const posKey = `${zoneHexPos.q},${zoneHexPos.r}`
+            if (restartingZonePositions.has(posKey)) {
+              console.log(`Preserving zone ${zoneId.slice(0, 8)} for restarting session at hex`, zoneHexPos)
+              continue // Don't delete - it's waiting for a restarting session
+            }
+          }
           zonesToDelete.push(zoneId)
         }
       }
@@ -2793,7 +3500,8 @@ function init() {
       const newlyIdle = state.attentionSystem.processStatusChanges(sessions)
 
       // Auto-focus first newly idle session if user hasn't overridden camera
-      if (newlyIdle.length > 0 && !state.userChangedCamera) {
+      // BUT: Don't auto-focus if user is in "All Sessions" view (they want the overview)
+      if (newlyIdle.length > 0 && !state.userChangedCamera && state.selectedManagedSession !== null) {
         const workingSessions = sessions.filter(s => s.status === 'working')
         if (workingSessions.length === 0) {
           const session = newlyIdle[0]
@@ -2808,6 +3516,9 @@ function init() {
     state.managedSessions = sessions
     renderManagedSessions()
 
+    // Update zone address panel if visible
+    updateZoneAddressPanel()
+
     // Sync zone labels with managed session names
     syncZoneLabels()
 
@@ -2820,16 +3531,27 @@ function init() {
       }
     }
 
-    // Restore or auto-select session
-    if (!state.selectedManagedSession && sessions.length > 0) {
-      // Try to restore from localStorage
+    // Restore or auto-select session (only once on initial load)
+    if (!state.hasInitializedSelection && sessions.length > 0) {
+      state.hasInitializedSelection = true
       const savedSessionId = localStorage.getItem('vibecraft-selected-session')
-      const savedSession = savedSessionId ? sessions.find(s => s.id === savedSessionId) : null
 
-      if (savedSession) {
-        selectManagedSession(savedSession.id)
+      // 'all' means user explicitly chose All Sessions view - respect that
+      if (savedSessionId === 'all') {
+        selectManagedSession(null)  // Explicitly set All Sessions view
+      } else if (savedSessionId === '@vibecraft') {
+        selectVibecraftInbox()  // Restore @Vibecraft inbox view
+      } else if (savedSessionId) {
+        // Restore specific session
+        const savedSession = sessions.find(s => s.id === savedSessionId)
+        if (savedSession) {
+          selectManagedSession(savedSession.id)
+        } else {
+          // Saved session no longer exists - fall back to first
+          selectManagedSession(sessions[0].id)
+        }
       } else {
-        // Fall back to first session
+        // No saved preference - select first session
         selectManagedSession(sessions[0].id)
       }
     }
@@ -2843,6 +3565,7 @@ function init() {
 
   // Handle permission prompts and text tiles
   state.client.onRawMessage((message) => {
+    console.log('[RawMessage] Type:', message.type, message.payload)
     if (message.type === 'permission_prompt') {
       const { sessionId, tool, context, options } = message.payload as {
         sessionId: string
@@ -2852,12 +3575,52 @@ function init() {
       }
       showPermissionModal(sessionId, tool, context, options)
     } else if (message.type === 'permission_resolved') {
-      hidePermissionModal()
+      const { sessionId } = message.payload as { sessionId: string }
+      resolvePermission(sessionId)
+      onPermissionResolved(sessionId) // Enable corrective input if in denial mode
     } else if (message.type === 'text_tiles') {
       // Update text tiles in scene
       const tiles = message.payload as import('../shared/types').TextTile[]
       if (state.scene) {
         state.scene.setTextTiles(tiles)
+      }
+    } else if (message.type === 'output_stream') {
+      // Show streaming output below the context label
+      const { sessionId, lines } = message.payload as { sessionId: string; lines: string[] }
+      if (state.scene && lines.length > 0) {
+        // Get current tool from local tracking
+        const currentTool = state.currentTools.get(sessionId)
+        if (currentTool) {
+          const station = getStationForTool(currentTool)
+          if (station !== 'center') {
+            const lastLine = lines[lines.length - 1].trim()
+            if (lastLine) {
+              state.scene.setStationOutput(station, lastLine, sessionId)
+            }
+          }
+        }
+      }
+    } else if (message.type === 'prompt_queued') {
+      // Show queued prompt in feed
+      const { sessionId, sessionName, prompt } = message.payload as {
+        sessionId: string
+        sessionName: string
+        prompt: { id: string; content: string; queuedAt: number }
+      }
+      // Get session color for the feed item
+      const managed = state.managedSessions.find(s => s.claudeSessionId === sessionId || s.id === sessionId)
+      const session = sessionId ? state.sessions.get(sessionId) : undefined
+      const color = session?.color ?? managed?.zonePosition ? undefined : undefined
+      state.feedManager?.addQueuedPrompt(sessionId, sessionName, prompt.id, prompt.content, prompt.queuedAt, color)
+    } else if (message.type === 'prompt_delivered') {
+      // Update queued prompt to show as delivered (single)
+      const { promptId } = message.payload as { sessionId: string; promptId: string }
+      state.feedManager?.markPromptDelivered(promptId)
+    } else if (message.type === 'prompts_delivered') {
+      // Update multiple queued prompts as delivered (batched)
+      const { promptIds } = message.payload as { sessionId: string; promptIds: string[] }
+      for (const promptId of promptIds) {
+        state.feedManager?.markPromptDelivered(promptId)
       }
     }
   })
@@ -2886,6 +3649,7 @@ function init() {
         ? state.managedSessions.find(s => s.id === state.selectedManagedSession) ?? null
         : null,
     onSelectManagedSession: selectManagedSession,
+    onSelectVibecraftInbox: selectVibecraftInbox,
     onFocusSession: focusSession,
     onGoToNextAttention: goToNextAttention,
     onUpdateAttentionBadge: updateAttentionBadge,
@@ -2940,6 +3704,9 @@ function init() {
     getManagedSessions: () => state.managedSessions,
   })
 
+  // Setup restart confirm modal
+  setupRestartConfirmModal()
+
   // Setup zone info modal (for session details)
   setupZoneInfoModal({
     soundEnabled: state.soundEnabled,
@@ -2953,6 +3720,9 @@ function init() {
 
   // Setup zone timeout modal (shown when zone creation takes too long)
   setupZoneTimeoutModal()
+
+  // Setup zone address panel (for @Vibecraft inbox)
+  setupZoneAddressPanel()
 
   // Setup not-connected overlay
   setupNotConnectedOverlay()

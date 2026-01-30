@@ -63,6 +63,53 @@
   gap: 6px;
 }
 
+/* Top tabs row - All Sessions and @Vibecraft side by side */
+.session-tabs-row {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.session-tabs-row .session-item {
+  flex: 1;
+  min-width: 0;  /* Allow shrinking */
+}
+
+.session-tabs-row .session-info {
+  overflow: hidden;
+}
+
+.session-tabs-row .session-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.session-tabs-row .session-detail {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* @Vibecraft inbox badge */
+.vibecraft-unread-badge {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  background: #ef4444;
+  color: white;
+  font-size: 10px;
+  font-weight: 700;
+  min-width: 16px;
+  height: 16px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 4px;
+  box-shadow: 0 0 6px rgba(239, 68, 68, 0.5);
+}
+
 /* Unified session item style - compact card layout */
 .session-item {
   display: flex;
@@ -127,6 +174,11 @@
   box-shadow: 0 0 6px rgba(239, 68, 68, 0.4);
 }
 
+.session-item .session-status.stopped {
+  background: #6b7280;
+  box-shadow: 0 0 6px rgba(107, 114, 128, 0.4);
+}
+
 /* Offline session styling */
 .session-item:has(.session-status.offline) {
   background: rgba(239, 68, 68, 0.08);
@@ -135,6 +187,16 @@
 
 .session-item:has(.session-status.offline):hover {
   background: rgba(239, 68, 68, 0.15);
+}
+
+/* Stopped session styling (Claude exited but tmux alive) */
+.session-item:has(.session-status.stopped) {
+  background: rgba(107, 114, 128, 0.08);
+  border: 1px solid rgba(107, 114, 128, 0.2);
+}
+
+.session-item:has(.session-status.stopped):hover {
+  background: rgba(107, 114, 128, 0.15);
 }
 
 .session-item .session-info {
@@ -271,5 +333,174 @@
 .session-item.active .session-hotkey {
   background: rgba(167, 139, 250, 0.2);
   border-color: rgba(167, 139, 250, 0.4);
+  color: #c4b5fd;
+}
+
+/* Zone Address Panel - for @Vibecraft inbox */
+#zone-address-panel {
+  width: 160px;
+  flex-shrink: 0;
+  border-right: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  flex-direction: column;
+  background: rgba(0, 0, 0, 0.2);
+}
+
+#zone-address-panel.hidden {
+  display: none;
+}
+
+.zone-address-header {
+  font-size: 11px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.5);
+  padding: 10px 12px 6px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+#zone-address-list {
+  flex: 1;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 0 8px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.zone-address-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid transparent;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: all 0.15s;
+  text-align: left;
+  font-family: inherit;
+  color: inherit;
+}
+
+.zone-address-item:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+.zone-address-item:active {
+  background: rgba(167, 139, 250, 0.15);
+  border-color: rgba(167, 139, 250, 0.3);
+}
+
+.zone-address-icon {
+  font-size: 14px;
+  flex-shrink: 0;
+}
+
+.zone-address-name {
+  font-size: 12px;
+  font-weight: 500;
+  color: #fff;
+  /* Allow wrapping to 4 lines, break on word boundaries */
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+  overflow-wrap: break-word;
+  hyphens: auto;
+  line-height: 1.3;
+}
+
+/* Tooltip for zone address items */
+.zone-address-item {
+  position: relative;
+}
+
+.zone-address-item[data-tooltip]::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  left: calc(100% + 8px);
+  top: 50%;
+  transform: translateY(-50%);
+  background: rgba(15, 23, 42, 0.95);
+  color: #fff;
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+  z-index: 1000;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+  transition-delay: 0s;
+}
+
+.zone-address-item[data-tooltip]:hover::after {
+  opacity: 1;
+  transition-delay: 0.7s;
+}
+
+.zone-address-desc {
+  font-size: 10px;
+  color: rgba(255, 255, 255, 0.4);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-left: auto;
+}
+
+/* Status indicator in zone address item */
+.zone-address-status {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: #666;
+}
+
+.zone-address-status.idle {
+  background: #4ade80;
+  box-shadow: 0 0 6px rgba(74, 222, 128, 0.4);
+}
+
+.zone-address-status.working {
+  background: #fbbf24;
+  box-shadow: 0 0 6px rgba(251, 191, 36, 0.4);
+  animation: pulse 1s infinite;
+}
+
+.zone-address-status.waiting {
+  background: #fb923c;
+  box-shadow: 0 0 6px rgba(251, 146, 60, 0.5);
+  animation: pulse 0.5s infinite;
+}
+
+.zone-address-status.offline {
+  background: #ef4444;
+  box-shadow: 0 0 6px rgba(239, 68, 68, 0.4);
+}
+
+.zone-address-status.stopped {
+  background: #6b7280;
+}
+
+/* Special styling for @all item */
+.zone-address-all {
+  background: rgba(167, 139, 250, 0.08);
+  border-color: rgba(167, 139, 250, 0.15);
+}
+
+.zone-address-all:hover {
+  background: rgba(167, 139, 250, 0.15);
+  border-color: rgba(167, 139, 250, 0.3);
+}
+
+.zone-address-all .zone-address-name {
   color: #c4b5fd;
 }

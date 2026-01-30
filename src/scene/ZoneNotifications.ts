@@ -110,6 +110,13 @@ export class ZoneNotifications {
   }
 
   /**
+   * Update a zone's position (e.g., after drag)
+   */
+  updateZonePosition(zoneId: string, position: THREE.Vector3): void {
+    this.zonePositions.set(zoneId, position.clone())
+  }
+
+  /**
    * Unregister a zone
    */
   unregisterZone(zoneId: string): void {

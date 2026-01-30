@@ -74,11 +74,12 @@ export interface KeyboardShortcutContext {
 
   /** Callbacks */
   onSelectManagedSession: (id: string | null) => void
+  onSelectVibecraftInbox: () => void
   onFocusSession: (sessionId: string) => void
   onGoToNextAttention: () => void
   onUpdateAttentionBadge: () => void
   onSetUserChangedCamera: (value: boolean) => void
-  onInterruptSession: (sessionName: string) => void
+  onInterruptSession: (sessionId: string, sessionName: string) => void
 }
 
 // ============================================================================
@@ -112,7 +113,7 @@ export function setupKeyboardShortcuts(ctx: KeyboardShortcutContext): void {
       const selectedSession = ctx.getSelectedManagedSession()
       if (selectedSession && selectedSession.status === 'working') {
         e.preventDefault()
-        ctx.onInterruptSession(selectedSession.name)
+        ctx.onInterruptSession(selectedSession.id, selectedSession.name)
         return
       }
 
@@ -186,7 +187,8 @@ export function setupKeyboardShortcuts(ctx: KeyboardShortcutContext): void {
     if (!useShortcut && inInput) return
 
     // Session keybinds (1-6, QWERTY, ASDFGH, ZXCVBN)
-    if (sessionIndex >= 0) {
+    // Skip if modal is open to prevent capturing keys meant for input fields
+    if (sessionIndex >= 0 && !isModal) {
       e.preventDefault() // Prevent Alt+key from triggering browser menus
       const index = sessionIndex
       const managedSessions = ctx.getManagedSessions()
@@ -243,6 +245,13 @@ export function setupKeyboardShortcuts(ctx: KeyboardShortcutContext): void {
         modal.classList.add('visible')
         setTimeout(() => nameInput?.focus(), 100)
       }
+      return
+    }
+
+    // Alt+V for @Vibecraft inbox
+    if (e.altKey && (e.key === 'v' || e.key === 'V')) {
+      e.preventDefault()
+      ctx.onSelectVibecraftInbox()
       return
     }
 

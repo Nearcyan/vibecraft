@@ -40,7 +40,8 @@
     "prepack": "npm run build",
     "prepublishOnly": "npm run build",
     "deploy": "./scripts/deploy.sh",
-    "release": "./scripts/release.sh"
+    "release": "./scripts/release.sh",
+    "message-logger": "tsx tools/message-logger.ts"
   },
   "dependencies": {
     "@deepgram/sdk": "^4.11.3",

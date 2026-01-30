@@ -326,6 +326,53 @@ export class HexGrid {
     this.spiralIndex = 0
   }
 
+  /**
+   * Reconstruct spiral index from currently occupied hexes
+   * Called after pre-populating occupancy to ensure new zones
+   * continue the spiral from the correct position
+   */
+  reconstructSpiralIndex(): void {
+    let maxIndex = 0
+    for (const key of this.occupied.keys()) {
+      const hex = this.parseHexKey(key)
+      const index = this.hexToSpiralIndex(hex)
+      maxIndex = Math.max(maxIndex, index)
+    }
+    this.spiralIndex = maxIndex + 1
+  }
+
+  /**
+   * Convert hex coordinate to spiral index (inverse of indexToHexCoord)
+   * Used by reconstructSpiralIndex to find the highest occupied index
+   */
+  private hexToSpiralIndex(hex: HexCoord): number {
+    if (hex.q === 0 && hex.r === 0) return 0
+
+    // Find which ring this hex is in
+    const ring = this.distance(hex, { q: 0, r: 0 })
+
+    // Calculate start index for this ring
+    // Ring 1 starts at index 1, ring 2 at 7, ring 3 at 19, etc.
+    let ringStart = 1
+    for (let r = 1; r < ring; r++) {
+      ringStart += r * 6
+    }
+
+    // Find position within ring by walking the ring
+    const hexesInRing = this.getHexesInRingPublic({ q: 0, r: 0 }, ring)
+    const posInRing = hexesInRing.findIndex(h => h.q === hex.q && h.r === hex.r)
+
+    return ringStart + Math.max(0, posInRing)
+  }
+
+  /**
+   * Get all hexes in a ring at a given distance from center (public version)
+   * Needed by hexToSpiralIndex
+   */
+  getHexesInRingPublic(center: HexCoord, ring: number): HexCoord[] {
+    return this.getHexesInRing(center, ring)
+  }
+
   // ============================================================================
   // Internal: Spiral Generation
   // ============================================================================

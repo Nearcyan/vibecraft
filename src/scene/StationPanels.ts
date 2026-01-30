@@ -116,6 +116,26 @@ export class StationPanels {
   }
 
   /**
+   * Update panel positions when zone moves
+   */
+  updateZonePosition(zoneId: string, zonePosition: THREE.Vector3): void {
+    const zonePanels = this.panels.get(zoneId)
+    if (!zonePanels) return
+
+    for (const [stationType, panel] of zonePanels) {
+      const offset = STATION_OFFSETS[stationType]
+      if (!offset) continue
+
+      const [ox, , oz] = offset
+      panel.sprite.position.set(
+        zonePosition.x + ox * 0.7,
+        zonePosition.y + 3.5,
+        zonePosition.z + oz * 0.7
+      )
+    }
+  }
+
+  /**
    * Add a tool use to station history
    */
   addToolUse(

@@ -54,6 +54,8 @@ export type SoundName =
   | 'zone_create' | 'zone_delete'
   // Session events
   | 'prompt' | 'stop' | 'notification' | 'thinking'
+  // Inter-instance messaging
+  | 'message_send' | 'message_receive'
   // Voice input
   | 'voice_start' | 'voice_stop'
   // App startup
@@ -126,6 +128,10 @@ const SOUND_SPATIAL_MODE: Record<SoundName, SpatialMode> = {
   prompt: 'positional',
   stop: 'positional',
   thinking: 'positional',
+
+  // Inter-instance messaging - positional (zone-to-zone)
+  message_send: 'positional',
+  message_receive: 'positional',
 
   // Notification - global (system-level alert)
   notification: 'global',
@@ -920,6 +926,27 @@ class SoundManager {
         VOL.QUIET - 2
       )
       setTimeout(() => synth2.triggerAttackRelease('F4', '8n'), 100)
+    },
+
+    // === INTER-INSTANCE MESSAGING ===
+
+    message_send: () => {
+      // Ascending chime - message sent
+      const synth = this.getSynth({ type: 'sine', attack: 0.01, decay: 0.12, sustain: 0, release: 0.1 })
+      synth.volume.value = this.applySpatialVolume(VOL.NORMAL)
+      synth.triggerAttackRelease('E5', '32n')
+      setTimeout(() => synth.triggerAttackRelease('G5', '32n'), 60)
+      setTimeout(() => synth.triggerAttackRelease('C6', '16n'), 120)
+      this.releaseSynth(synth, 400)
+    },
+
+    message_receive: () => {
+      // Soft double-tone - message received
+      const synth = this.getSynth({ type: 'triangle', attack: 0.01, decay: 0.15, sustain: 0, release: 0.12 })
+      synth.volume.value = this.applySpatialVolume(VOL.PROMINENT)
+      synth.triggerAttackRelease('C5', '16n')
+      setTimeout(() => synth.triggerAttackRelease('E5', '8n'), 80)
+      this.releaseSynth(synth, 400)
     },
 
     // === VOICE INPUT ===
