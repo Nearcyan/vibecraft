@@ -177,6 +177,19 @@ export function setupKeyboardShortcuts(ctx: KeyboardShortcutContext): void {
     // NORMAL MODE HANDLING
     // ========================================================================
 
+    // Alt+N for new session (must be checked before session keybinds since N is a session key)
+    if (e.altKey && (e.key === 'n' || e.key === 'N')) {
+      e.preventDefault()
+      // Open the modal
+      const modal = document.getElementById('new-session-modal')
+      const nameInput = document.getElementById('session-name-input') as HTMLInputElement
+      if (modal) {
+        modal.classList.add('visible')
+        setTimeout(() => nameInput?.focus(), 100)
+      }
+      return
+    }
+
     // Alt+key works everywhere, plain key only outside inputs
     // Session keys: 1-6, Q-Y, A-H, Z-N
     const sessionIndex = getSessionIndexFromKey(e.key)
@@ -230,19 +243,6 @@ export function setupKeyboardShortcuts(ctx: KeyboardShortcutContext): void {
       ctx.onSetUserChangedCamera(true)
       ctx.onSelectManagedSession(null)
       scene.setOverviewMode()
-      return
-    }
-
-    // Alt+N for new session
-    if (e.altKey && (e.key === 'n' || e.key === 'N')) {
-      e.preventDefault()
-      // Open the modal
-      const modal = document.getElementById('new-session-modal')
-      const nameInput = document.getElementById('session-name-input') as HTMLInputElement
-      if (modal) {
-        modal.classList.add('visible')
-        setTimeout(() => nameInput?.focus(), 100)
-      }
       return
     }
 
