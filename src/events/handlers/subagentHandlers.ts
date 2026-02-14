@@ -17,8 +17,14 @@ export function registerSubagentHandlers(): void {
     if (!ctx.session) return
     if (event.tool !== 'Task') return
 
-    const description = (event.toolInput as { description?: string }).description
-    ctx.session.subagents.spawn(event.toolUseId, description)
+    const input = event.toolInput as {
+      description?: string
+      team_name?: string
+      name?: string
+    }
+
+    // Pass team member name for agent teams
+    ctx.session.subagents.spawn(event.toolUseId, input.description, input.name)
     ctx.session.stats.activeSubagents = ctx.session.subagents.count
   })
 

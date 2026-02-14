@@ -213,6 +213,14 @@ export const TOOL_STATION_MAP: Record<ToolName, StationType> = {
   TodoWrite: 'taskboard',
   AskUserQuestion: 'center',
   NotebookEdit: 'desk',
+  // Agent team tools
+  TeamCreate: 'portal',
+  TeamDelete: 'portal',
+  SendMessage: 'portal',
+  TaskCreate: 'taskboard',
+  TaskUpdate: 'taskboard',
+  TaskList: 'taskboard',
+  TaskGet: 'taskboard',
 }
 
 /** Get station for a tool (handles unknown/MCP tools) */
@@ -254,6 +262,87 @@ export interface TaskToolInput {
   description: string
   prompt: string
   subagent_type: string
+  team_name?: string
+  name?: string
+}
+
+// ============================================================================
+// Agent Team Types
+// ============================================================================
+
+/** Team member status */
+export type TeamMemberStatus = 'active' | 'idle' | 'working' | 'offline'
+
+/** A member of an agent team */
+export interface TeamMember {
+  /** Human-readable name (e.g., "researcher", "tester") */
+  name: string
+  /** Unique agent ID */
+  agentId: string
+  /** Agent type/role (e.g., "general-purpose", "Explore") */
+  agentType: string
+  /** Assigned color for visualization */
+  color: number
+  /** Current status */
+  status: TeamMemberStatus
+  /** Whether this is the team lead */
+  isLead?: boolean
+}
+
+/** Task status in team task list */
+export type TeamTaskStatus = 'pending' | 'in_progress' | 'completed'
+
+/** A task in the team's task list */
+export interface TeamTask {
+  /** Task ID */
+  id: string
+  /** Brief task title */
+  subject: string
+  /** Task description */
+  description?: string
+  /** Current status */
+  status: TeamTaskStatus
+  /** Owner agent name */
+  owner?: string
+  /** IDs of tasks this is blocked by */
+  blockedBy?: string[]
+  /** Active form (present continuous, e.g., "Running tests") */
+  activeForm?: string
+}
+
+/** Message types between team members */
+export type TeamMessageType = 'message' | 'broadcast' | 'shutdown_request' | 'shutdown_response' | 'plan_approval_request' | 'plan_approval_response'
+
+/** A message between team members */
+export interface TeamMessage {
+  /** Sender agent name */
+  from: string
+  /** Recipient agent name (null for broadcast) */
+  to: string | null
+  /** Message type */
+  type: TeamMessageType
+  /** Message content */
+  content: string
+  /** Short summary */
+  summary?: string
+  /** Timestamp */
+  timestamp: number
+}
+
+/** State of an agent team */
+export interface TeamState {
+  /** Team name */
+  name: string
+  /** Team lead agent ID */
+  leaderId: string
+  /** Team members */
+  members: TeamMember[]
+  /** Team tasks */
+  tasks: TeamTask[]
+  /** Recent messages */
+  messages: TeamMessage[]
+  /** Creation timestamp */
+  createdAt: number
 }
 
 // ============================================================================
