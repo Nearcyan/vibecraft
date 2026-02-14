@@ -1,9 +1,11 @@
 /**
  * SubagentManager - Manages subagent visualizations
  *
- * Tracks Task tool spawns and creates mini-Claude instances for each active subagent
+ * Tracks Task tool spawns and creates mini-Claude instances for each active subagent.
+ * Enhanced for agent team mode with name labels.
  */
 
+import * as THREE from 'three'
 import type { WorkshopScene } from '../scene/WorkshopScene'
 import { Claude, type ClaudeOptions } from './Claude'
 
@@ -13,6 +15,10 @@ export interface Subagent {
   claude: Claude
   spawnTime: number
   description?: string
+  /** Team member name (for agent teams) */
+  teamName?: string
+  /** Name label sprite */
+  nameLabel?: THREE.Sprite
 }
 
 // Different colors for subagents to distinguish them
@@ -36,8 +42,11 @@ export class SubagentManager {
 
   /**
    * Spawn a new subagent when a Task tool starts
+   * @param toolUseId - The tool use ID
+   * @param description - Optional description
+   * @param teamMemberName - Optional team member name (for agent teams)
    */
-  spawn(toolUseId: string, description?: string): Subagent {
+  spawn(toolUseId: string, description?: string, teamMemberName?: string): Subagent {
     // Don't spawn duplicates
     if (this.subagents.has(toolUseId)) {
       return this.subagents.get(toolUseId)!
@@ -70,12 +79,73 @@ export class SubagentManager {
       claude,
       spawnTime: Date.now(),
       description,
+      teamName: teamMemberName,
+    }
+
+    // Create name label for team members
+    if (teamMemberName) {
+      const label = this.createNameLabel(teamMemberName, color)
+      label.position.copy(claude.mesh.position)
+      label.position.y += 1.5 // Above the character
+      this.scene.scene.add(label)
+      subagent.nameLabel = label
     }
 
     this.subagents.set(toolUseId, subagent)
-    console.log(`Subagent spawned: ${toolUseId}`, description)
+    console.log(`Subagent spawned: ${toolUseId}`, description, teamMemberName ? `(${teamMemberName})` : '')
 
     return subagent
+  }
+
+  /**
+   * Create a name label sprite
+   */
+  private createNameLabel(name: string, color: number): THREE.Sprite {
+    const canvas = document.createElement('canvas')
+    const ctx = canvas.getContext('2d')!
+    canvas.width = 256
+    canvas.height = 64
+
+    // Background
+    ctx.fillStyle = `rgba(15, 23, 42, 0.8)`
+    ctx.roundRect(0, 0, canvas.width, canvas.height, 8)
+    ctx.fill()
+
+    // Border
+    ctx.strokeStyle = `#${color.toString(16).padStart(6, '0')}`
+    ctx.lineWidth = 2
+    ctx.roundRect(2, 2, canvas.width - 4, canvas.height - 4, 6)
+    ctx.stroke()
+
+    // Text
+    ctx.fillStyle = '#e2e8f0'
+    ctx.font = 'bold 24px system-ui, sans-serif'
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillText(name, canvas.width / 2, canvas.height / 2)
+
+    const texture = new THREE.CanvasTexture(canvas)
+    const material = new THREE.SpriteMaterial({
+      map: texture,
+      transparent: true,
+    })
+
+    const sprite = new THREE.Sprite(material)
+    sprite.scale.set(1.2, 0.3, 1)
+
+    return sprite
+  }
+
+  /**
+   * Update name label positions (call in render loop for team members)
+   */
+  updateLabels(): void {
+    for (const subagent of this.subagents.values()) {
+      if (subagent.nameLabel) {
+        subagent.nameLabel.position.copy(subagent.claude.mesh.position)
+        subagent.nameLabel.position.y += 1.5
+      }
+    }
   }
 
   /**
@@ -84,6 +154,12 @@ export class SubagentManager {
   remove(toolUseId: string): void {
     const subagent = this.subagents.get(toolUseId)
     if (subagent) {
+      // Remove name label if present
+      if (subagent.nameLabel) {
+        this.scene.scene.remove(subagent.nameLabel)
+        subagent.nameLabel.material.map?.dispose()
+        subagent.nameLabel.material.dispose()
+      }
       subagent.claude.dispose()
       this.subagents.delete(toolUseId)
       console.log(`Subagent removed: ${toolUseId}`)
@@ -116,8 +192,26 @@ export class SubagentManager {
    */
   dispose(): void {
     for (const subagent of this.subagents.values()) {
+      // Remove name label if present
+      if (subagent.nameLabel) {
+        this.scene.scene.remove(subagent.nameLabel)
+        subagent.nameLabel.material.map?.dispose()
+        subagent.nameLabel.material.dispose()
+      }
       subagent.claude.dispose()
     }
     this.subagents.clear()
+  }
+
+  /**
+   * Get a subagent by team member name
+   */
+  getByTeamName(name: string): Subagent | undefined {
+    for (const subagent of this.subagents.values()) {
+      if (subagent.teamName === name) {
+        return subagent
+      }
+    }
+    return undefined
   }
 }

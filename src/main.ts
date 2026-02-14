@@ -60,6 +60,10 @@ import { checkForUpdates } from './ui/VersionChecker'
 import { drawMode } from './ui/DrawMode'
 import { setupTextLabelModal, showTextLabelModal } from './ui/TextLabelModal'
 import { createSessionAPI, type SessionAPI } from './api'
+// Agent team mode support
+import { MessageAnimator } from './entities/MessageAnimator'
+import { teamManager } from './entities/TeamManager'
+import { taskListPanel } from './ui/TaskListPanel'
 
 // ============================================================================
 // Configuration
@@ -132,6 +136,7 @@ interface AppState {
   promptHistory: string[]  // History of sent prompts for up/down navigation
   historyIndex: number  // Current position in history (-1 = not navigating)
   historyDraft: string  // Saved draft when navigating history
+  messageAnimator: MessageAnimator | null  // Animates messages between team members
 }
 
 const state: AppState = {
@@ -154,6 +159,7 @@ const state: AppState = {
   promptHistory: [],
   historyIndex: -1,
   historyDraft: '',
+  messageAnimator: null,  // Initialized in init()
 }
 
 // Expose for console testing (can remove in production)
@@ -2610,6 +2616,63 @@ function init() {
 
   // Start rendering
   state.scene.start()
+
+  // Initialize message animator for agent team mode
+  state.messageAnimator = new MessageAnimator(state.scene.scene)
+
+  // Add render callback for message animator and subagent labels
+  state.scene.onRender((delta) => {
+    // Update message animations
+    state.messageAnimator?.update(delta)
+
+    // Update subagent name labels
+    for (const session of state.sessions.values()) {
+      session.subagents.updateLabels()
+    }
+  })
+
+  // Subscribe to team message events for animations
+  teamManager.on((event) => {
+    if (event.type !== 'message_sent' || !event.message || !state.messageAnimator) return
+
+    const message = event.message
+    const team = event.team
+
+    // Find sender position
+    const senderMember = team.members.find(m => m.name === message.from)
+    if (!senderMember) return
+
+    // Get sender's 3D position (from their subagent)
+    for (const session of state.sessions.values()) {
+      const senderSubagent = session.subagents.getByTeamName(message.from)
+      if (!senderSubagent) continue
+
+      const senderPos = senderSubagent.claude.mesh.position.clone()
+
+      if (message.type === 'broadcast') {
+        // Get all other member positions for broadcast
+        const targetPositions: THREE.Vector3[] = []
+        for (const member of team.members) {
+          if (member.name === message.from) continue
+          const targetSubagent = session.subagents.getByTeamName(member.name)
+          if (targetSubagent) {
+            targetPositions.push(targetSubagent.claude.mesh.position.clone())
+          }
+        }
+        if (targetPositions.length > 0) {
+          state.messageAnimator!.animateBroadcast(senderPos, targetPositions)
+        }
+      } else if (message.to) {
+        // Direct message - find recipient position
+        const recipientSubagent = session.subagents.getByTeamName(message.to)
+        if (recipientSubagent) {
+          const recipientPos = recipientSubagent.claude.mesh.position.clone()
+          state.messageAnimator!.animateMessage(senderPos, recipientPos, message.type)
+        }
+      }
+      break
+    }
+  })
 
   // Initialize attention system
   state.attentionSystem = new AttentionSystem({

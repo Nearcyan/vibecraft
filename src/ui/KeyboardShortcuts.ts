@@ -19,6 +19,7 @@ import type { WorkshopScene } from '../scene/WorkshopScene'
 import type { ManagedSession } from '../../shared/types'
 import { keybindManager } from './KeybindConfig'
 import { drawMode } from './DrawMode'
+import { taskListPanel } from './TaskListPanel'
 
 // ============================================================================
 // Session Keybinds
@@ -287,6 +288,13 @@ export function setupKeyboardShortcuts(ctx: KeyboardShortcutContext): void {
       if (devPanel) {
         devPanel.classList.toggle('hidden')
       }
+      return
+    }
+
+    // Alt+T for task list panel toggle (agent team tasks)
+    if (e.altKey && (e.key === 't' || e.key === 'T')) {
+      e.preventDefault()
+      taskListPanel.toggle()
       return
     }
 

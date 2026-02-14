@@ -94,4 +94,40 @@ export function registerSoundHandlers(): void {
     if (!ctx.soundEnabled) return
     soundManager.play('notification')  // Global sound, no spatial
   })
+
+  // Team create sound
+  eventBus.on('pre_tool_use', (event: PreToolUseEvent, ctx) => {
+    if (!ctx.soundEnabled) return
+    if (event.tool === 'TeamCreate') {
+      const spatial = getSpatialOptions(ctx)
+      soundManager.play('team_create', spatial)
+    }
+  })
+
+  // Team message sounds
+  eventBus.on('pre_tool_use', (event: PreToolUseEvent, ctx) => {
+    if (!ctx.soundEnabled) return
+    if (event.tool !== 'SendMessage') return
+
+    const input = event.toolInput as { type?: string }
+    const spatial = getSpatialOptions(ctx)
+
+    if (input.type === 'broadcast') {
+      soundManager.play('team_broadcast')  // Global sound
+    } else {
+      soundManager.play('team_message', spatial)
+    }
+  })
+
+  // Task completion sound (for team tasks)
+  eventBus.on('pre_tool_use', (event: PreToolUseEvent, ctx) => {
+    if (!ctx.soundEnabled) return
+    if (event.tool !== 'TaskUpdate') return
+
+    const input = event.toolInput as { status?: string }
+    if (input.status === 'completed') {
+      const spatial = getSpatialOptions(ctx)
+      soundManager.play('task_complete', spatial)
+    }
+  })
 }

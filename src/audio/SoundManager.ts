@@ -58,6 +58,8 @@ export type SoundName =
   | 'voice_start' | 'voice_stop'
   // App startup
   | 'intro'
+  // Agent team events
+  | 'team_create' | 'team_message' | 'team_broadcast' | 'task_complete'
 
 // Map tool names to sound names (handles aliases)
 const TOOL_SOUND_MAP: Record<string, SoundName> = {
@@ -73,6 +75,14 @@ const TOOL_SOUND_MAP: Record<string, SoundName> = {
   TodoWrite: 'todo',
   NotebookEdit: 'write', // shares write sound
   AskUserQuestion: 'notification', // uses notification sound
+  // Agent team tools
+  TeamCreate: 'team_create',
+  TeamDelete: 'zone_delete', // reuse zone delete sound
+  SendMessage: 'team_message',
+  TaskCreate: 'todo',        // reuse todo sound
+  TaskUpdate: 'todo',        // reuse todo sound
+  TaskList: 'grep',          // reuse grep sound (searching)
+  TaskGet: 'read',           // reuse read sound
 }
 
 // Spatial mode for each sound
@@ -136,6 +146,12 @@ const SOUND_SPATIAL_MODE: Record<SoundName, SpatialMode> = {
 
   // App startup - global
   intro: 'global',
+
+  // Agent team events - positional (zone-based)
+  team_create: 'positional',
+  team_message: 'positional',
+  team_broadcast: 'global',      // Broadcast should be heard everywhere
+  task_complete: 'positional',
 }
 
 // Options for playing a sound with spatial positioning
@@ -961,6 +977,55 @@ class SoundManager {
       synth.triggerAttackRelease('E4', '2n', now + 0.1)
       synth.triggerAttackRelease('G4', '2n', now + 0.15)
       synth.triggerAttackRelease('D5', '2n', now + 0.2)
+    },
+
+    // === AGENT TEAM EVENTS ===
+
+    team_create: () => {
+      // Rising chord - team assembling
+      const synth = this.createDisposablePolySynth(
+        { type: 'sine', attack: 0.05, decay: 0.3, sustain: 0.2, release: 0.4 },
+        VOL.LOUD,
+        1200
+      )
+      const now = Tone.now()
+      synth.triggerAttackRelease('C4', '8n', now)
+      synth.triggerAttackRelease('E4', '8n', now + 0.08)
+      synth.triggerAttackRelease('G4', '8n', now + 0.16)
+      synth.triggerAttackRelease('B4', '8n', now + 0.24)
+      synth.triggerAttackRelease('D5', '4n', now + 0.32)
+    },
+
+    team_message: () => {
+      // Soft blip - message sent
+      const synth = this.getSynth({ type: 'sine', attack: 0.005, decay: 0.1, sustain: 0, release: 0.08 })
+      synth.volume.value = this.applySpatialVolume(VOL.SOFT)
+      synth.triggerAttackRelease('E5', '32n')
+      setTimeout(() => synth.triggerAttackRelease('G5', '32n'), 50)
+      this.releaseSynth(synth, 200)
+    },
+
+    team_broadcast: () => {
+      // Expanding ripple - broadcast to all
+      const synth = this.createDisposablePolySynth(
+        { type: 'triangle', attack: 0.02, decay: 0.2, sustain: 0.1, release: 0.3 },
+        VOL.PROMINENT,
+        800
+      )
+      const now = Tone.now()
+      // Spreading notes outward
+      synth.triggerAttackRelease('E4', '16n', now)
+      synth.triggerAttackRelease(['C4', 'G4'], '16n', now + 0.05)
+      synth.triggerAttackRelease(['A3', 'B4'], '16n', now + 0.1)
+    },
+
+    task_complete: () => {
+      // Satisfying check - task done
+      const synth = this.getSynth({ type: 'sine', attack: 0.01, decay: 0.15, sustain: 0, release: 0.2 })
+      synth.volume.value = this.applySpatialVolume(VOL.PROMINENT)
+      synth.triggerAttackRelease('G4', '16n')
+      setTimeout(() => synth.triggerAttackRelease('C5', '8n'), 80)
+      this.releaseSynth(synth, 400)
     },
   }
 }
